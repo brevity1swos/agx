@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-12-02
+
+### Bug Fixes
+
+- Project review sweep (parsers, redaction, replay, cli, mcp) ([#21](https://github.com/brevity1swos/agx/pull/21))
+
+
 ## [0.4.1] - 2026-11-10
 
 ### Documentation

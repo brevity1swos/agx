@@ -6,6 +6,57 @@ Stability commitments — which fields, flags, and APIs will or won't change acr
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-02
+
+### Bug Fixes
+
+- Macos-15 wheel runner and url security bump ([#20](https://github.com/brevity1swos/agx/pull/20))
+Fixes two CI problems.
+
+  - **The PyPI pipeline could never publish.** GitHub retired the
+  `macos-14` runner image ("The configuration 'macos-14-arm64-us-default'
+  is not supported"). The `macos-arm64` wheel job was cancelled within a
+  second of starting, so the publish job was skipped on the
+  agx-core-v0.4.1 release. It now runs on `macos-15`, which is also Apple
+  Silicon.
+  - **The weekly audit was failing.** `url` 2.5.8 has RUSTSEC-2026-0592
+  (stack overflow in `Url::origin()`). Only the optional
+  `embedding-search` feature pulls it in (fastembed → hf-hub → reqwest),
+  so default builds weren't affected. It's bumped to the fixed 2.5.9,
+  which keeps the same Rust 1.63 floor.
+
+  ## Test plan
+
+  - [x] `cargo audit`: no vulnerabilities, only unmaintained-crate
+  warnings
+  - [x] `cargo clippy --workspace --all-targets --features
+  embedding-search -- -D warnings`
+  - [ ] CI on this PR
+  - [ ] After merge: `workflow_dispatch` of `python-wheels` on main to
+  confirm the macOS wheel builds
+
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+  ---------
+- Project review sweep (parsers, redaction, replay, cli, mcp) ([#21](https://github.com/brevity1swos/agx/pull/21))
+
+### Miscellaneous
+
+- Add MIT and Apache-2.0 license texts ([#23](https://github.com/brevity1swos/agx/pull/23))
+## Summary
+  - Adds `LICENSE-MIT` and `LICENSE-APACHE`. The README and every crate's
+  `Cargo.toml` declare `MIT OR Apache-2.0`, but the repo had no license
+  files, so the README's license badge pointed at nothing.
+  - Both are the standard texts, with the copyright held by "agx
+  contributors".
+
+  ## Test plan
+  - [x] Texts match the standard MIT and Apache-2.0 licenses
+  - [x] No code changes
+
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+
 ## [0.4.0] - 2026-11-10
 
 ### Documentation
