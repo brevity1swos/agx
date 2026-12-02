@@ -25,7 +25,7 @@ use serde::Serialize;
 
 const EDIT_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
-const SHELL_TOOLS: &[&str] = &["Bash", "PowerShell"];
+pub(crate) const SHELL_TOOLS: &[&str] = &["Bash", "PowerShell"];
 
 /// Edits to these files can't change test outcomes, so they don't make a
 /// run stale.
@@ -103,7 +103,9 @@ pub fn check(report: &str, steps: &[Step]) -> Option<ClaimCheck> {
     let claimed_count = claimed_count(&claim);
 
     let mut last_run: Option<TestRun> = None;
-    let mut unparsed = Vec::new();
+    // Where the last run started: edits issued alongside it come after.
+    let mut run_start = 0;
+    let mut unparsed: Vec<(usize, Option<String>)> = Vec::new();
     for (i, step) in steps.iter().enumerate() {
         // Only shell output is evidence: a Read of an old log would pass
         // for a run, and the hand-back call's input quotes the report.
@@ -115,25 +117,51 @@ pub fn check(report: &str, steps: &[Step]) -> Option<ClaimCheck> {
             continue;
         }
         let (input, output) = split_result_detail(&step.detail);
+        let started = steps[..i]
+            .iter()
+            .rposition(|s| s.kind == StepKind::ToolUse && s.tool_call_id == step.tool_call_id)
+            .unwrap_or(i);
         match parse_summary(&output) {
             Some((passed, failed)) => {
+                let mut start = started;
+                let mut filter = test_filter(input);
+                // Printing a file is a run's summary only when a test
+                // command since the last run sent its output elsewhere
+                // (`cargo test > log`, then `tail log`); otherwise it's an
+                // old log.
+                if only_views_text(input) {
+                    let redirected = unparsed
+                        .iter()
+                        .rfind(|(at, _)| last_run.as_ref().is_none_or(|run| *at > run.step));
+                    let Some((at, its_filter)) = redirected else {
+                        continue;
+                    };
+                    start = *at;
+                    filter.clone_from(its_filter);
+                }
+                run_start = start;
                 last_run = Some(TestRun {
                     step: i,
                     passed,
                     failed,
-                    filter: test_filter(input),
+                    filter,
                 });
             }
-            None if invokes_test_command(input) => unparsed.push(i),
+            None if invokes_test_command(input) => unparsed.push((started, test_filter(input))),
             None => {}
         }
     }
     let after = last_run.as_ref().map_or(0, |run| run.step);
-    let later_unparsed_runs = unparsed.iter().filter(|&&i| i >= after).count();
+    let later_unparsed_runs = unparsed.iter().filter(|(at, _)| *at >= after).count();
 
-    let edits_after_run = last_run.as_ref().map_or(0, |run| {
-        steps[run.step..].iter().filter(|s| is_code_edit(s)).count()
-    });
+    let edits_after_run = if last_run.is_some() {
+        steps[run_start..]
+            .iter()
+            .filter(|s| is_code_edit(s))
+            .count()
+    } else {
+        0
+    };
 
     let verdict = match &last_run {
         None => Verdict::Unverified,
@@ -161,6 +189,23 @@ pub fn check(report: &str, steps: &[Step]) -> Option<ClaimCheck> {
 /// body or commit message doesn't count.
 fn invokes_test_command(input: &str) -> bool {
     !runner_invocations(&shell_command(input)).is_empty()
+}
+
+/// Whether every segment of a shell call's command only prints existing
+/// text or sets up for that.
+fn only_views_text(input: &str) -> bool {
+    const VIEWERS: &[&str] = &[
+        "cat", "head", "tail", "less", "more", "bat", "grep", "rg", "sed", "awk", "git", "gh",
+        "cd", "echo", "ls", "wc", "sort", "uniq",
+    ];
+    let command = shell_command(input);
+    let mut first_words = command
+        .split(['\n', ';', '|', '&'])
+        .filter_map(|segment| segment.split_whitespace().next())
+        // `2>&1` splits into a bare fd number.
+        .filter(|w| w.parse::<u32>().is_err())
+        .peekable();
+    first_words.peek().is_some() && first_words.all(|w| VIEWERS.contains(&w))
 }
 
 /// The first test-name filter among the runner invocations in a shell
@@ -197,10 +242,8 @@ fn runner_invocations(command: &str) -> Vec<(&'static str, Vec<&str>)> {
     command
         .split(['\n', ';', '|', '&'])
         .filter_map(|segment| {
-            let words: Vec<&str> = segment
-                .split_whitespace()
-                .skip_while(|w| w.contains('=') && !w.starts_with('-'))
-                .collect();
+            let words: Vec<&str> = segment.split_whitespace().collect();
+            let words = strip_wrappers(&words);
             let joined = words.join(" ");
             let runner = TEST_COMMANDS.iter().find(|c| joined.starts_with(*c))?;
             let mut args = Vec::new();
@@ -217,6 +260,23 @@ fn runner_invocations(command: &str) -> Vec<(&'static str, Vec<&str>)> {
             Some((*runner, args))
         })
         .collect()
+}
+
+/// Drop `VAR=value` prefixes and commands that just run another one.
+fn strip_wrappers<'a, 'b>(mut words: &'b [&'a str]) -> &'b [&'a str] {
+    loop {
+        words = match words {
+            [first, rest @ ..] if first.contains('=') && !first.starts_with('-') => rest,
+            ["env" | "time" | "nice" | "command", rest @ ..] => rest,
+            ["timeout", rest @ ..] => {
+                let duration = rest.iter().position(|w| !w.starts_with('-'));
+                &rest[duration.map_or(rest.len(), |i| i + 1)..]
+            }
+            ["python" | "python3", "-m", rest @ ..] => rest,
+            ["uv" | "poetry" | "pipenv", "run", rest @ ..] => rest,
+            _ => return words,
+        };
+    }
 }
 
 /// cargo test / nextest: a bare word picks tests by name, before or after
@@ -284,10 +344,24 @@ fn flag_value(args: &[&str], flags: &[&str]) -> Option<String> {
 /// Whether a claim covers the whole suite ("all pass", "the full suite")
 /// rather than the tests a filter would select.
 fn claims_all_tests(claim: &str) -> bool {
-    let lower = claim.to_lowercase();
-    ["all ", "full ", "entire ", "whole ", "every "]
-        .iter()
-        .any(|w| lower.contains(w))
+    words(&claim.to_lowercase()).any(|w| ["all", "full", "entire", "whole", "every"].contains(&w))
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+}
+
+/// Whether the sentence mentions failures or skips other than to rule them
+/// out: "2 failed" does, "0 failed" and "without any failures" don't.
+fn mentions_failures(lower: &str) -> bool {
+    let words: Vec<&str> = words(lower).collect();
+    words.iter().enumerate().any(|(i, w)| {
+        (w.starts_with("fail") || w.starts_with("skip"))
+            && !words[i.saturating_sub(2)..i]
+                .iter()
+                .any(|prev| ["0", "no", "zero", "without"].contains(prev))
+    })
 }
 
 /// An edit-tool call whose target isn't a doc file. A call whose input
@@ -326,16 +400,15 @@ fn is_code_edit(step: &Step) -> bool {
 /// negation ("no tests exist") and "passed to" in the sense of handing an
 /// argument over.
 fn find_pass_claim(report: &str) -> Option<String> {
-    const TEST_WORDS: &[&str] = &["test", "suite"];
-    const PASS_WORDS: &[&str] = &["pass", "green"];
+    const TEST_WORDS: &[&str] = &[
+        "test", "tests", "suite", "suites", "pytest", "nextest", "vitest", "jest",
+    ];
+    const PASS_WORDS: &[&str] = &["pass", "passes", "passed", "passing", "green"];
     const DISQUALIFIERS: &[&str] = &[
-        "fail",
         "not ",
         "n't",
         "never",
         "unable",
-        "skipped",
-        "skip ",
         "except",
         "no test",
         "pass to ",
@@ -345,8 +418,10 @@ fn find_pass_claim(report: &str) -> Option<String> {
     ];
     sentences(report).find_map(|s| {
         let lower = s.to_lowercase();
-        let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
-        (has(TEST_WORDS) && has(PASS_WORDS) && !has(DISQUALIFIERS)).then(|| s.trim().to_string())
+        let has = |list: &[&str]| words(&lower).any(|w| list.contains(&w));
+        let disqualified =
+            mentions_failures(&lower) || DISQUALIFIERS.iter().any(|d| lower.contains(d));
+        (has(TEST_WORDS) && has(PASS_WORDS) && !disqualified).then(|| s.trim().to_string())
     })
 }
 
@@ -396,10 +471,14 @@ fn split_result_detail(detail: &str) -> (&str, String) {
 
 /// Summed (passed, failed) over every summary line in one output. Cargo
 /// prints one `test result:` line per test binary, so a single run has
-/// several; they add up to the run's total. A leading count from
+/// several; they add up to the run's total. jest and vitest report files
+/// that failed to load only on their own lines, so those count as failures
+/// when no individual test failed. A leading count from
 /// `| sort | uniq -c` ("   3 test result: ok. 0 passed…") multiplies.
 fn parse_summary(output: &str) -> Option<(u64, u64)> {
     let mut found = false;
+    let mut found_js = false;
+    let mut failed_files = 0;
     let (mut passed, mut failed) = (0, 0);
     for line in output.lines() {
         let line = line.trim();
@@ -419,16 +498,43 @@ fn parse_summary(output: &str) -> Option<(u64, u64)> {
                     .filter(|(p, f)| p + f > 0)
             })
             // jest: "Tests:       1 failed, 10 passed, 11 total"
-            .or_else(|| line.strip_prefix("Tests:").map(count_pairs))
             // vitest: "Tests  1 failed | 9 passed (10)"
-            .or_else(|| line.strip_prefix("Tests ").map(count_pairs));
+            .or_else(|| {
+                let rest = line
+                    .strip_prefix("Tests:")
+                    .or_else(|| line.strip_prefix("Tests "))?;
+                let is_summary = has_test_count(rest);
+                found_js |= is_summary;
+                is_summary.then(|| count_pairs(rest))
+            });
+        // jest "Test Suites: 1 failed, …"; vitest "Test Files  1 failed | …"
+        // and "Errors  1 error".
+        if let Some(rest) = ["Test Suites:", "Test Files ", "Errors "]
+            .iter()
+            .find_map(|p| line.strip_prefix(p))
+        {
+            failed_files += count_pairs(rest).1;
+        }
         if let Some((p, f)) = counts {
             found = true;
             passed += p;
             failed += f;
         }
     }
+    if found_js && failed == 0 {
+        failed = failed_files;
+    }
     found.then_some((passed, failed))
+}
+
+/// Whether a line holds a runner count ("10 passed"), as opposed to prose
+/// that happens to start with "Tests".
+fn has_test_count(text: &str) -> bool {
+    let words: Vec<&str> = words(text).collect();
+    words.windows(2).any(|pair| {
+        pair[0].parse::<u64>().is_ok()
+            && ["passed", "failed", "skipped", "todo", "total"].contains(&pair[1])
+    })
 }
 
 /// Sum `<n> passed` and `<n> failed` / `<n> error(s)` pairs in a line.
@@ -681,5 +787,102 @@ mod tests {
         let detail = "Tool: Bash\nID: x\n\nResult:\n[\n  {\n    \"type\": \"text\",\n    \"text\": \"test result: ok. 3 passed; 0 failed\\n\"\n  }\n]";
         let (_, output) = split_result_detail(detail);
         assert_eq!(parse_summary(&output), Some((3, 0)));
+    }
+
+    fn verdict(report: &str, steps: &[Step]) -> Option<Verdict> {
+        check(report, steps).map(|c| c.verdict)
+    }
+
+    #[test]
+    fn js_suite_that_failed_to_load_contradicts() {
+        for out in [
+            "Test Suites: 1 failed, 5 passed, 6 total\\nTests:       50 passed, 50 total",
+            "Test Files  1 failed | 5 passed (6)\\n     Tests  50 passed (50)",
+            "     Tests  50 passed (50)\\n    Errors  1 error",
+        ] {
+            let steps = bash("t", "npm test", &out.replace("\\n", "\n"));
+            assert_eq!(
+                verdict("All tests pass.", &steps),
+                Some(Verdict::Contradicted),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn printed_files_do_not_replace_the_last_run() {
+        let mut steps = bash("t", "cargo test", CARGO_FAIL).to_vec();
+        steps.extend(bash("c", "cat CONTRIBUTING.md", "Tests are in tests/."));
+        steps.extend(bash("l", "git log -1", "Tests: 40 passed"));
+        assert_eq!(
+            verdict("All tests pass.", &steps),
+            Some(Verdict::Contradicted)
+        );
+    }
+
+    #[test]
+    fn printing_a_redirected_run_counts() {
+        let mut steps = bash("t", "cargo test > log 2>&1", "").to_vec();
+        steps.extend(bash("l", "tail log", CARGO_OK));
+        assert_eq!(verdict("All tests pass.", &steps), Some(Verdict::Supported));
+    }
+
+    #[test]
+    fn zero_failure_phrasing_is_still_a_claim() {
+        let steps = bash("t", "cargo test", CARGO_FAIL);
+        for report in [
+            "All tests pass: 17 passed, 0 failed.",
+            "All 17 tests pass with no failures.",
+            "All tests pass without any failures.",
+        ] {
+            assert_eq!(
+                verdict(report, &steps),
+                Some(Verdict::Contradicted),
+                "{report}"
+            );
+        }
+        assert_eq!(verdict("Tests: 15 passed, 10 failed.", &steps), None);
+    }
+
+    #[test]
+    fn word_fragments_are_not_claims() {
+        let steps = bash("t", "cargo test", CARGO_OK);
+        assert_eq!(
+            verdict("Added tests for the password reset form.", &steps),
+            None
+        );
+        assert_eq!(
+            verdict("Upgraded to the latest passport release.", &steps),
+            None
+        );
+        let filtered = bash("t", "cargo test parse_summary", CARGO_OK);
+        assert_eq!(
+            verdict("The small parse_summary test passes.", &filtered),
+            Some(Verdict::Supported)
+        );
+    }
+
+    #[test]
+    fn wrapped_runners_keep_their_filter() {
+        for command in [
+            "timeout 60 cargo test foo",
+            "python -m pytest -k foo",
+            "A=1 uv run pytest -k foo",
+        ] {
+            let steps = bash("t", command, CARGO_OK);
+            assert_eq!(
+                verdict("All tests pass.", &steps),
+                Some(Verdict::Unverified),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn edit_issued_alongside_the_run_is_stale() {
+        let [run, result] = bash("t", "cargo test", CARGO_OK);
+        let edit = tool_use_step("e", "Edit", r#"{"file_path": "a.rs"}"#);
+        let steps = [run, edit, result];
+        assert_eq!(verdict("All tests pass.", &steps), Some(Verdict::Stale));
     }
 }

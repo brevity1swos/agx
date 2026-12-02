@@ -84,7 +84,7 @@ fn record(map: &mut BTreeMap<String, Vec<usize>>, tag: &str, line: usize) {
 }
 
 pub fn scan(format: Format, path: &Path) -> Result<UnknownReport> {
-    let content = std::fs::read_to_string(path)
+    let content = crate::timeline::read_lossy(path)
         .with_context(|| format!("reading session file: {}", path.display()))?;
     let mut report = UnknownReport {
         format: Some(format),
@@ -192,13 +192,14 @@ fn scan_claude_code(content: &str, report: &mut UnknownReport) {
 }
 
 const CODEX_KNOWN_TOP: &[&str] = &["session_meta", "event_msg", "response_item", "turn_context"];
-// `reasoning` items are skipped on purpose (encrypted summaries). Other
-// tool-call payloads (`custom_tool_call`, `local_shell_call`) stay
-// unknown — they are real coverage gaps, not noise.
+// `reasoning` items are skipped on purpose (encrypted summaries).
 const CODEX_KNOWN_PAYLOAD: &[&str] = &[
     "message",
     "function_call",
     "function_call_output",
+    "custom_tool_call",
+    "custom_tool_call_output",
+    "local_shell_call",
     "reasoning",
 ];
 

@@ -10,7 +10,7 @@
 //! confusing UTF-8 decode failure, so the failure mode is "agx tells you
 //! how to fix it" not "panic".
 //!
-//! The protobuf-decoding path reuses `otel_json::append_span` for the
+//! The protobuf-decoding path reuses `otel_json::build_steps` for the
 //! actual span → Step conversion. Only the wire decode is different.
 
 // Imports used only by the stub path below. The feature-on path lives in
@@ -36,8 +36,8 @@ pub use real::load;
 
 #[cfg(feature = "otel-proto")]
 mod real {
-    use crate::otel_json::append_span;
-    use crate::timeline::{Step, compute_durations};
+    use crate::otel_json::{SpanData, build_steps};
+    use crate::timeline::Step;
     use anyhow::{Context, Result};
     use prost::Message;
     use std::collections::HashMap;
@@ -74,6 +74,8 @@ mod real {
     struct Span {
         #[prost(fixed64, tag = "7")]
         start_time_unix_nano: u64,
+        #[prost(fixed64, tag = "8")]
+        end_time_unix_nano: u64,
         #[prost(message, repeated, tag = "9")]
         attributes: Vec<KeyValue>,
     }
@@ -117,33 +119,18 @@ mod real {
         let data = TracesData::decode(bytes.as_slice())
             .with_context(|| format!("decoding OTLP protobuf: {}", path.display()))?;
 
-        // Flatten every span into a single chronologically-ordered list.
-        // Same convention as otel_json::load so multi-resource / multi-scope
-        // files produce one coherent timeline.
-        let mut all_spans: Vec<(&Span, u64)> = Vec::new();
-        for rs in &data.resource_spans {
-            for ss in &rs.scope_spans {
-                for span in &ss.spans {
-                    all_spans.push((span, span.start_time_unix_nano));
-                }
-            }
-        }
-        all_spans.sort_by_key(|(_, ts)| *ts);
-
-        let mut steps: Vec<Step> = Vec::new();
-        for (span, ts_ns) in all_spans {
-            // Convert prost attrs → owned HashMap<String, Value>, then
-            // re-borrow as HashMap<&str, Value> to match the signature
-            // append_span already uses for the JSON path.
-            let attrs_owned = index_attributes(&span.attributes);
-            let attrs_borrowed: HashMap<&str, serde_json::Value> = attrs_owned
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.clone()))
-                .collect();
-            append_span(&attrs_borrowed, ts_ns, &mut steps);
-        }
-        compute_durations(&mut steps);
-        Ok(steps)
+        let spans = data
+            .resource_spans
+            .iter()
+            .flat_map(|rs| &rs.scope_spans)
+            .flat_map(|ss| &ss.spans)
+            .map(|span| SpanData {
+                attrs: index_attributes(&span.attributes),
+                start_ns: Some(span.start_time_unix_nano),
+                end_ns: Some(span.end_time_unix_nano),
+            })
+            .collect();
+        Ok(build_steps(spans))
     }
 
     fn index_attributes(attrs: &[KeyValue]) -> HashMap<String, serde_json::Value> {
@@ -220,6 +207,7 @@ mod real {
                     scope_spans: vec![ScopeSpans {
                         spans: vec![Span {
                             start_time_unix_nano: 1_000_000_000,
+                            end_time_unix_nano: 0,
                             attributes: vec![
                                 kv_str("gen_ai.operation.name", "chat"),
                                 kv_str("gen_ai.request.model", "gpt-5"),
@@ -264,6 +252,7 @@ mod real {
                     scope_spans: vec![ScopeSpans {
                         spans: vec![Span {
                             start_time_unix_nano: 2_000_000_000,
+                            end_time_unix_nano: 0,
                             attributes: vec![
                                 kv_str("gen_ai.operation.name", "execute_tool"),
                                 kv_str("gen_ai.tool.name", "list_dir"),
@@ -292,6 +281,7 @@ mod real {
                         scope_spans: vec![ScopeSpans {
                             spans: vec![Span {
                                 start_time_unix_nano: 3_000_000_000,
+                                end_time_unix_nano: 0,
                                 attributes: vec![
                                     kv_str("gen_ai.operation.name", "chat"),
                                     kv_str("gen_ai.prompt.0.role", "user"),
@@ -304,6 +294,7 @@ mod real {
                         scope_spans: vec![ScopeSpans {
                             spans: vec![Span {
                                 start_time_unix_nano: 1_000_000_000,
+                                end_time_unix_nano: 0,
                                 attributes: vec![
                                     kv_str("gen_ai.operation.name", "chat"),
                                     kv_str("gen_ai.prompt.0.role", "user"),
@@ -330,11 +321,13 @@ mod real {
                             // Non-GenAI span — no gen_ai.operation.name.
                             Span {
                                 start_time_unix_nano: 1_000_000_000,
+                                end_time_unix_nano: 0,
                                 attributes: vec![kv_str("http.method", "GET")],
                             },
                             // GenAI chat span.
                             Span {
                                 start_time_unix_nano: 2_000_000_000,
+                                end_time_unix_nano: 0,
                                 attributes: vec![
                                     kv_str("gen_ai.operation.name", "chat"),
                                     kv_str("gen_ai.prompt.0.role", "user"),

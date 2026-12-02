@@ -27,7 +27,7 @@
 use crate::format::{self, Format};
 use crate::loader::load_session;
 use crate::timeline::{SessionTotals, Step, compute_session_totals, compute_tool_stats};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -572,6 +572,26 @@ fn print_trajectory_stats_text(stats: &TrajectoryStats) {
     );
 }
 
+/// `--fail-on-errored` tripped: an expected outcome (exit 1), as opposed to
+/// agx itself failing (exit 2).
+#[derive(Debug)]
+pub struct ErroredGate {
+    pub parse_errors: usize,
+    pub tool_errors: usize,
+}
+
+impl std::fmt::Display for ErroredGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "--fail-on-errored: {} parse error(s), {} tool-error result(s) detected",
+            self.parse_errors, self.tool_errors
+        )
+    }
+}
+
+impl std::error::Error for ErroredGate {}
+
 /// Arguments for the `agx corpus` subcommand. Wired up in `main.rs`.
 #[derive(Debug)]
 pub struct CorpusArgs {
@@ -593,7 +613,7 @@ pub struct CorpusArgs {
     /// errors go to stderr so stdout stays pipeable into `jq` / `xargs`.
     /// Intended for CI / eval pipelines.
     pub jsonl: bool,
-    /// When true, exit with code 2 if any parse failure occurred OR any
+    /// When true, exit with code 1 if any parse failure occurred OR any
     /// tool_result across the corpus matched the is_error_result
     /// heuristic. Exit 0 otherwise. Orthogonal to the rendering mode.
     pub fail_on_errored: bool,
@@ -634,6 +654,10 @@ pub fn no_tui(_parsed: Vec<ParsedSession>, _stats: &CorpusStats, _no_cost: bool)
 pub fn run(args: &CorpusArgs, tui_launcher: &TuiLauncher<'_>) -> Result<()> {
     use std::time::Instant;
     let t_walk = Instant::now();
+    // The walk skips unreadable subdirectories, but an unreadable root must
+    // not pass as an empty corpus (`--fail-on-errored` would exit 0).
+    std::fs::read_dir(&args.dir)
+        .with_context(|| format!("reading corpus directory: {}", args.dir.display()))?;
     let files = discover_files(&args.dir, args.max_depth);
     let file_count = files.len();
     let walk_ms = t_walk.elapsed().as_secs_f64() * 1000.0;
@@ -668,9 +692,7 @@ pub fn run(args: &CorpusArgs, tui_launcher: &TuiLauncher<'_>) -> Result<()> {
     // into a nonzero exit. Evaluated before the rendering branch so we
     // don't have to clone `parsed` — the TUI path takes it by value.
     // The rendering side effects still run; the fail is reported at the
-    // end via `anyhow::bail` (exit code 1 via anyhow's normal error
-    // path — simpler than reserving a distinct code 2 and bypassing
-    // anyhow's reporting for this one case).
+    // end via `ErroredGate` (exit code 1; other errors exit 2).
     let parse_error_count = errors.len();
     let tool_error_count: usize = parsed
         .iter()
@@ -711,10 +733,11 @@ pub fn run(args: &CorpusArgs, tui_launcher: &TuiLauncher<'_>) -> Result<()> {
     }
 
     if fail_on_errored {
-        anyhow::bail!(
-            "--fail-on-errored: {parse_error_count} parse error(s), \
-             {tool_error_count} tool-error result(s) detected",
-        );
+        return Err(ErroredGate {
+            parse_errors: parse_error_count,
+            tool_errors: tool_error_count,
+        }
+        .into());
     }
 
     if args.bench {

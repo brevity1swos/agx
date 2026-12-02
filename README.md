@@ -210,7 +210,7 @@ Loaded Claude Code session from assets/sample_session.jsonl
   11 timeline steps: 1 user, 4 assistant, 3 tool_uses, 3 tool_results
   740 input tokens, 345 output, 6810 cache_read, 1500 cache_create
   models: claude-opus-4-6
-  estimated cost: $0.0753 USD
+  estimated cost: $0.0251 USD
 First 20:
     1  [user]   Write a Python function that returns the first n Fibonacci n…
     2  [asst]   I'll create a fib.py with an iterative implementation — sing…
@@ -246,7 +246,7 @@ Press `?` or `F1` inside the TUI for the full cheat sheet.
 |---|---|
 | `f` | open filter prompt (hides non-matching rows) |
 | `/` | open search prompt (highlights matches) |
-| `//query` | semantic search (opt-in: `--features embedding-search`) |
+| `/` then `//query` | semantic search (opt-in: `--features embedding-search`) |
 | `n` / `N` | next / prev search match |
 
 ### Bookmarks & Annotations
@@ -289,7 +289,7 @@ Everything below works end-to-end on real sessions across all supported formats,
 - **USD cost estimates**: hand-curated pricing table in `crates/agx-core/src/pricing.rs` covers opus-4-6, sonnet-4-6, haiku-4-5, gpt-5, gpt-5-mini, gemini-2-5-pro, gemini-2-5-flash. Returns `None` on unknown models rather than fabricating cost.
 - **`--summary`**: non-interactive total-tokens / total-cost / unique-models lines plus step counts and first 20 step labels
 - **TUI cost rendering**: running session cost in the status bar, per-step tokens + cost in the detail pane, session totals in the stats overlay (`s`)
-- **`--no-cost`**: suppresses cost estimates everywhere (summary, TUI, exports) while keeping token counts — for unpriced custom models or when cost is noise
+- **`--no-cost`**: suppresses cost estimates in the summary, TUI, and Markdown / HTML exports while keeping token counts — for unpriced custom models or when cost is noise. JSON output keeps its `cost_usd` fields so the schema stays stable
 - **`--export md | html | json | trajectory-openai`**: Markdown transcript, self-contained HTML (inline CSS, no JS, no external assets), stable-schema JSON (public programmatic interface), and OpenAI fine-tuning JSONL (one `{messages}` object per session)
 
 **Navigation & UI**
@@ -299,7 +299,7 @@ Everything below works end-to-end on real sessions across all supported formats,
 - **Latency annotations**: per-step duration computed from timestamps, shown in detail pane
 - **Filter** (`f`): case-insensitive substring match, hides non-matching rows
 - **Search** (`/`): highlights matches with distinct bg, `n`/`N` to navigate hits
-- **Semantic search** (`//query`, opt-in): ranks steps by meaning, not substring. Build with `cargo install agx-tui --features embedding-search` (adds fastembed + ONNX Runtime; first use downloads a ~90MB MiniLM model to `~/.cache/fastembed/`). Without the feature, `//query` prints a rebuild hint and leaves existing search state intact.
+- **Semantic search** (press `/`, then type `//query`; opt-in): ranks steps by meaning, not substring. Build with `cargo install agx-tui --features embedding-search` (adds fastembed + ONNX Runtime; first use downloads a ~90MB MiniLM model to `~/.cache/fastembed/`). Without the feature, `//query` prints a rebuild hint and leaves existing search state intact.
 - **Bookmarks** (`m<char>` / `'<char>`): survive filter cycles, report hidden-by-filter
 - **Jump to step** (`:N`): command-mode numeric jump
 - **Time-travel scrubbing bar**: bottom progress gauge with position indicator

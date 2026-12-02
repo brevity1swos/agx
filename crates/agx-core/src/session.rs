@@ -49,7 +49,11 @@ pub enum UserContentItem {
     },
     ToolResult {
         tool_use_id: String,
+        /// Optional in the Anthropic API; absent for empty results.
+        #[serde(default, deserialize_with = "crate::timeline::null_as_default")]
         content: ToolResultContent,
+        #[serde(default)]
+        is_error: Option<bool>,
     },
     #[serde(other)]
     Other,
@@ -60,6 +64,12 @@ pub enum UserContentItem {
 pub enum ToolResultContent {
     Text(String),
     Items(Vec<serde_json::Value>),
+}
+
+impl Default for ToolResultContent {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -164,9 +174,15 @@ pub fn load(path: &Path) -> Result<Vec<Entry>> {
         if line.trim().is_empty() {
             continue;
         }
-        let entry: Entry = serde_json::from_str(&line)
-            .with_context(|| format!("parsing line {} of session file", i + 1))?;
-        entries.push(entry);
+        match serde_json::from_str::<Entry>(&line) {
+            Ok(entry) => entries.push(entry),
+            // A session that is still being written, or whose writer was
+            // killed, can end mid-record. Keep everything before it.
+            Err(e) if e.is_eof() && !buf.ends_with(b"\n") && !entries.is_empty() => break,
+            Err(e) => {
+                return Err(e).with_context(|| format!("parsing line {} of session file", i + 1));
+            }
+        }
     }
     Ok(entries)
 }
@@ -289,5 +305,31 @@ mod tests {
         let steps = crate::timeline::build(&load(f.path()).unwrap());
         assert_eq!(steps[0].cache_create, Some(30));
         assert_eq!(steps[0].cache_create_1h, Some(30));
+    }
+
+    fn load_text(content: &[u8]) -> Result<Vec<Entry>> {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(f.path(), content).unwrap();
+        load(f.path())
+    }
+
+    const USER: &str =
+        r#"{"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"hi"}}"#;
+
+    #[test]
+    fn unfinished_last_line_keeps_earlier_entries() {
+        let cut = format!("{USER}\n{}", &USER[..40]);
+        assert_eq!(load_text(cut.as_bytes()).unwrap().len(), 1);
+        // A truncated record in the middle is still a parse error.
+        let middle = format!("{USER}\n{}\n{USER}\n", &USER[..40]);
+        assert!(load_text(middle.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn tool_result_without_content_parses() {
+        let line = r#"{"type":"user","uuid":"u2","parentUuid":"u1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true}]}}"#;
+        let entries = load_text(line.as_bytes()).unwrap();
+        let steps = crate::timeline::build(&entries);
+        assert_eq!(steps[0].is_error, Some(true));
     }
 }

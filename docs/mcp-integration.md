@@ -64,14 +64,26 @@ failure message as text content, so the model can see it and react.
   "mcpServers": {
     "agx": {
       "command": "agx-mcp",
-      "args": ["--session", "${CLAUDE_SESSION_FILE}"]
+      "args": ["--session", "${AGX_SESSION}"]
     }
   }
 }
 ```
 
-Claude Code substitutes `${CLAUDE_SESSION_FILE}` with the path to
-the running session's JSONL. The agent then sees `agx_*` tools in
+Claude Code documents no variable holding the running session's
+transcript path, so export `AGX_SESSION` yourself before starting
+`claude`, or write an absolute path here. Transcripts live at
+`~/.claude/projects/<project>/<session-id>.jsonl`. `agx-mcp` reads the
+file on each tool call, so it need not exist at startup, e.g.:
+
+```bash
+id=$(uuidgen | tr 'A-Z' 'a-z')
+export AGX_SESSION="$HOME/.claude/projects/$(pwd | sed 's/[^A-Za-z0-9]/-/g')/$id.jsonl"
+claude --session-id "$id"
+```
+
+The path stays fixed for that server, so a session started with `/clear`
+or `/resume` needs a new one. The agent then sees `agx_*` tools in
 its tool list and can call them like any other MCP tool.
 
 ## Wiring into Cline / Gemini CLI / others

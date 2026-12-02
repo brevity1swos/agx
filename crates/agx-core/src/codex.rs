@@ -26,19 +26,34 @@ pub fn load(path: &Path) -> Result<Vec<Step>> {
     use std::io::{BufRead, BufReader};
     let file = File::open(path)
         .with_context(|| format!("opening codex session file: {}", path.display()))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
     let mut entries: Vec<Entry> = Vec::with_capacity(1024);
-    for (i, line) in reader.lines().enumerate() {
-        let line = line.with_context(|| format!("reading line {} of codex session", i + 1))?;
+    for i in 0.. {
+        // Raw bytes, decoded lossily — see session.rs.
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .with_context(|| format!("reading line {} of codex session", i + 1))?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
         if line.trim().is_empty() {
             continue;
         }
-        let entry = serde_json::from_str::<Entry>(&line)
-            .with_context(|| format!("parsing line {} of codex session", i + 1))?;
-        entries.push(entry);
+        match serde_json::from_str::<Entry>(&line) {
+            Ok(entry) => entries.push(entry),
+            // Unfinished final record — see session.rs.
+            Err(e) if e.is_eof() && !buf.ends_with(b"\n") && !entries.is_empty() => break,
+            Err(e) => {
+                return Err(e).with_context(|| format!("parsing line {} of codex session", i + 1));
+            }
+        }
     }
 
-    let tool_meta = collect_tool_meta(&entries);
+    // Filled while walking, so a reused call_id pairs with the latest call.
+    let mut tool_meta: HashMap<String, ToolMeta> = HashMap::new();
     let mut steps = Vec::new();
     // Current Codex rollouts carry the model on `turn_context` entries and
     // usage on `event_msg` / `token_count` events rather than on the
@@ -97,7 +112,7 @@ pub fn load(path: &Path) -> Result<Vec<Step>> {
                     };
                 }
             }
-            Some("function_call") => {
+            Some("function_call" | "custom_tool_call" | "local_shell_call") => {
                 let call_id = entry
                     .payload
                     .get("call_id")
@@ -107,11 +122,24 @@ pub fn load(path: &Path) -> Result<Vec<Step>> {
                     .payload
                     .get("name")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("(unknown)");
+                    .unwrap_or(if payload_type == Some("local_shell_call") {
+                        "local_shell"
+                    } else {
+                        "(unknown)"
+                    });
                 let input_pretty = prettify_codex_arguments(&entry.payload);
                 maybe_step = Some(tool_use_step(call_id, name, &input_pretty));
+                if !call_id.is_empty() {
+                    tool_meta.insert(
+                        call_id.to_string(),
+                        ToolMeta {
+                            name: name.to_string(),
+                            input_pretty,
+                        },
+                    );
+                }
             }
-            Some("function_call_output") => {
+            Some("function_call_output" | "custom_tool_call_output") => {
                 let call_id = entry
                     .payload
                     .get("call_id")
@@ -136,7 +164,11 @@ pub fn load(path: &Path) -> Result<Vec<Step>> {
             step.timestamp_ms = ts;
             let is_assistant_message = payload_type == Some("message")
                 && entry.payload.get("role").and_then(|v| v.as_str()) == Some("assistant");
-            let is_model_output = is_assistant_message || payload_type == Some("function_call");
+            let is_model_output = is_assistant_message
+                || matches!(
+                    payload_type,
+                    Some("function_call" | "custom_tool_call" | "local_shell_call")
+                );
             steps.push(step);
             let idx = steps.len() - 1;
             if is_model_output && anchor.is_none() {
@@ -247,34 +279,17 @@ struct ToolMeta {
     input_pretty: String,
 }
 
-fn collect_tool_meta(entries: &[Entry]) -> HashMap<String, ToolMeta> {
-    let mut map = HashMap::new();
-    for entry in entries {
-        if entry.kind != "response_item" {
-            continue;
-        }
-        if entry.payload.get("type").and_then(|t| t.as_str()) != Some("function_call") {
-            continue;
-        }
-        let Some(call_id) = entry.payload.get("call_id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let name = entry
-            .payload
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("(unknown)")
-            .to_string();
-        let input_pretty = prettify_codex_arguments(&entry.payload);
-        map.insert(call_id.to_string(), ToolMeta { name, input_pretty });
-    }
-    map
-}
-
 // Codex stores function_call arguments as a serialized JSON string inside
 // the `arguments` field. Try to re-parse and pretty-print; fall back to the
-// raw string if that fails.
+// raw string if that fails. Custom tools (apply_patch) carry freeform text in
+// `input` instead, and local_shell_call an `action` object.
 fn prettify_codex_arguments(payload: &serde_json::Value) -> String {
+    if let Some(input) = payload.get("input").and_then(|v| v.as_str()) {
+        return input.to_string();
+    }
+    if let Some(action) = payload.get("action") {
+        return timeline::pretty_json(action);
+    }
     let raw = payload
         .get("arguments")
         .and_then(|v| v.as_str())
@@ -327,6 +342,29 @@ mod tests {
         assert!(steps[0].detail.contains("hello"));
         assert_eq!(steps[1].kind, StepKind::AssistantText);
         assert!(steps[1].detail.contains("hi there"));
+    }
+
+    #[test]
+    fn custom_and_local_shell_calls_pair_with_their_outputs() {
+        let jsonl = r#"{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1","name":"apply_patch","input":"*** Begin Patch\n*** End Patch"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"{\"output\":\"boom\",\"metadata\":{\"exit_code\":1}}"}}
+{"type":"response_item","payload":{"type":"local_shell_call","call_id":"c2","status":"completed","action":{"type":"exec","command":["ls"]}}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"c2","output":"file1"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}}}}
+"#;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut f, jsonl.as_bytes()).unwrap();
+        let steps = load(f.path()).unwrap();
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].tool_name.as_deref(), Some("apply_patch"));
+        assert!(steps[0].detail.contains("*** Begin Patch"));
+        assert_eq!(steps[1].tool_name.as_deref(), Some("apply_patch"));
+        assert!(timeline::is_error_result(&steps[1]));
+        assert_eq!(steps[2].tool_name.as_deref(), Some("local_shell"));
+        assert!(steps[2].detail.contains("ls"));
+        assert_eq!(steps[3].tool_name.as_deref(), Some("local_shell"));
+        assert!(!timeline::is_error_result(&steps[3]));
+        assert_eq!(steps[0].tokens_in, Some(10));
     }
 
     #[test]
@@ -464,5 +502,13 @@ mod tests {
         let totals = crate::timeline::compute_session_totals(&steps);
         assert_eq!(totals.tokens_in + totals.cache_read, 2500);
         assert!(totals.cost_usd.is_some());
+    }
+
+    #[test]
+    fn invalid_utf8_and_unfinished_last_line_still_load() {
+        let mut f = NamedTempFile::new().unwrap();
+        f.write_all(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"a\xffb\"}]}}\n{\"type\":\"respon")
+            .unwrap();
+        assert_eq!(load(f.path()).unwrap().len(), 1);
     }
 }

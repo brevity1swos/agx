@@ -5,8 +5,8 @@ use crate::timeline::{
 use anyhow::Result;
 use arboard::Clipboard;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
-    MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -164,8 +164,18 @@ impl App {
         self.show_heatmap = !self.show_heatmap;
     }
 
+    /// Swap in freshly loaded steps, keeping the filter, search, bookmarks
+    /// and the selected step (by original index, not view row).
     fn reload_steps(&mut self, new_steps: Vec<Step>) {
-        let old_sel = self.list_state.selected();
+        let old_sel = self
+            .list_state
+            .selected()
+            .and_then(|row| self.filtered_view.get(row).copied());
+        let old_matches: Vec<usize> = self
+            .search_matches
+            .iter()
+            .filter_map(|&row| self.filtered_view.get(row).copied())
+            .collect();
         self.steps = new_steps;
         self.bg_flags = compute_bg_flags(&self.steps);
         self.batch_flags = compute_batch_flags(&self.steps);
@@ -174,18 +184,31 @@ impl App {
         self.tool_stats = compute_tool_stats(&self.steps);
         self.session_totals = compute_session_totals(&self.steps);
         self.fork_indices = crate::timeline::fork_root_indices(&self.steps);
-        self.filter = None;
-        self.search = None;
-        self.search_matches.clear();
-        self.bookmarks.clear();
-        self.filtered_view = (0..self.steps.len()).collect();
-        // Clamp into the new list; an empty list selects nothing and a
-        // first growth from empty lands on step 0.
-        let new_sel = if self.steps.is_empty() {
-            None
-        } else {
-            Some(old_sel.map_or(0, |sel| sel.min(self.steps.len() - 1)))
+        let len = self.steps.len();
+        self.bookmarks.retain(|_, &mut orig| orig < len);
+        self.filtered_view = match &self.filter {
+            Some(query) => self.filter_matches(query),
+            None => (0..len).collect(),
         };
+        if self.filtered_view.is_empty() && self.filter.is_some() {
+            self.filter = None;
+            self.filtered_view = (0..len).collect();
+        }
+        if self.search.as_deref().is_some_and(|q| q.starts_with("//")) {
+            // Semantic matches can't be recomputed cheaply; carry them over.
+            self.search_matches = old_matches
+                .iter()
+                .filter_map(|orig| self.filtered_view.binary_search(orig).ok())
+                .collect();
+        } else {
+            self.recompute_search_matches();
+        }
+        // Same step, else the next visible one, else the last. An empty
+        // list selects nothing; a first growth from empty lands on step 0.
+        let new_sel = self.filtered_view.len().checked_sub(1).map(|last| {
+            let orig = old_sel.unwrap_or(0);
+            self.filtered_view.partition_point(|&i| i < orig).min(last)
+        });
         self.list_state.select(new_sel);
         self.sync_conversation_cursor();
     }
@@ -487,7 +510,7 @@ impl App {
         let trimmed = text.trim();
         let changed = self.annotations.set(step_idx, trimmed);
         if let Some(path) = &self.session_path {
-            match self.annotations.save_for(path) {
+            match self.annotations.save_note(path, step_idx) {
                 Ok(_) => {
                     let msg = if trimmed.is_empty() {
                         format!("cleared annotation for step {}", step_idx + 1)
@@ -649,20 +672,24 @@ impl App {
         }
     }
 
+    /// Original indices of the steps whose label contains `query`.
+    fn filter_matches(&self, query: &str) -> Vec<usize> {
+        let needle = query.to_lowercase();
+        self.steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.label.to_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     fn apply_filter(&mut self, query: &str) {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             self.clear_filter();
             return;
         }
-        let needle = trimmed.to_lowercase();
-        let indices: Vec<usize> = self
-            .steps
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.label.to_lowercase().contains(&needle))
-            .map(|(i, _)| i)
-            .collect();
+        let indices = self.filter_matches(trimmed);
         if indices.is_empty() {
             self.status_msg = Some(format!("no matches for '{trimmed}'"));
             return;
@@ -732,9 +759,16 @@ impl App {
             self.status_msg = Some("empty semantic query".into());
             return;
         }
-        let Some(orig_matches) = crate::semantic::rank(query, &self.steps) else {
-            self.status_msg = Some(crate::semantic::FEATURE_DISABLED_MESSAGE.into());
-            return;
+        let orig_matches = match crate::semantic::rank(query, &self.steps) {
+            Ok(Some(matches)) => matches,
+            Ok(None) => {
+                self.status_msg = Some(crate::semantic::FEATURE_DISABLED_MESSAGE.into());
+                return;
+            }
+            Err(e) => {
+                self.status_msg = Some(format!("semantic search failed: {e:#}"));
+                return;
+            }
         };
         if orig_matches.is_empty() {
             self.status_msg = Some(format!("no semantic matches for '{query}'"));
@@ -988,12 +1022,45 @@ pub struct NotifyConfig {
     pub on_idle_ms: Option<u64>,
 }
 
+/// Reloads the session for `--live`: the (possibly sliced) steps, and for a
+/// sliced view the original index of each.
+pub type ReloadFn = dyn Fn() -> Result<(Vec<Step>, Option<Vec<usize>>)>;
+
+/// ratatui drops control characters, which would delete tabs outright.
+fn expand_tabs(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\t') {
+        text.replace('\t', "    ").into()
+    } else {
+        text.into()
+    }
+}
+
+/// One-line preview of a command about to be replayed. Newlines stay
+/// visible and a cut is marked, so nothing that would run is hidden.
+fn replay_preview(command: &str) -> String {
+    const WIDTH: usize = 60;
+    let mut preview: String = command
+        .chars()
+        .take(WIDTH)
+        .map(|c| match c {
+            '\n' => '⏎',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let hidden = command.chars().count().saturating_sub(WIDTH);
+    if hidden > 0 {
+        preview.push_str(&format!("… (+{hidden} chars, see detail pane)"));
+    }
+    preview
+}
+
 // Each argument is an independent launch option from main.rs; bundling
 // them into a struct would just move the same list one level down.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     steps: Vec<Step>,
-    reload_fn: Option<&dyn Fn() -> Result<Vec<Step>>>,
+    reload_fn: Option<&ReloadFn>,
     no_cost: bool,
     session_path: Option<&std::path::Path>,
     index_map: Option<&[usize]>,
@@ -1053,7 +1120,7 @@ const CLAIM_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
-    reload_fn: Option<&dyn Fn() -> Result<Vec<Step>>>,
+    reload_fn: Option<&ReloadFn>,
     notify: NotifyConfig,
     replay: crate::replay::ReplayConfig,
     session_path: Option<&std::path::Path>,
@@ -1074,12 +1141,22 @@ fn run_loop(
     // `R` on a replayable step; cleared on y/n. A Some value means
     // "next keystroke is a confirm response."
     let mut pending_replay: Option<(usize, String)> = None;
+    // (mtime, length) of the session file at the last reload. Taken before
+    // reading, so a write during the read triggers another one.
+    let file_stamp = || {
+        let meta = std::fs::metadata(session_path?).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    };
+    let mut loaded_stamp = None;
     loop {
-        // Live reload: poll file and refresh if step count changed.
+        // Live reload: re-read whenever the file changed. Formats kept in
+        // one JSON document change in place without adding steps.
+        let stamp = reload_fn.and_then(|_| file_stamp());
         if let Some(reload) = reload_fn
-            && let Ok(new_steps) = reload()
-            && new_steps.len() != app.steps.len()
+            && (stamp.is_none() || stamp != loaded_stamp)
+            && let Ok((new_steps, new_map)) = reload()
         {
+            loaded_stamp = stamp;
             let prev_len = app.steps.len();
             let grew = new_steps.len() > prev_len;
             // Snapshot the newly-added steps before reload_steps() moves
@@ -1095,6 +1172,13 @@ fn run_loop(
                 Vec::new()
             };
             app.reload_steps(new_steps);
+            if let Some(map) = new_map {
+                if let Some(path) = session_path {
+                    app.annotations =
+                        crate::annotations::Annotations::load_for(path).remapped(&map);
+                }
+                app.index_map = Some(map);
+            }
             last_growth = std::time::Instant::now();
             idle_fired = false;
             for label in error_labels {
@@ -1109,6 +1193,8 @@ fn run_loop(
         {
             last_claim_poll = std::time::Instant::now();
             for alert in watch.poll() {
+                // The alert replaces the confirm prompt, so disarm it.
+                pending_replay = None;
                 // The task text comes from the transcript; keep control
                 // characters out of the terminal.
                 let who: String = alert
@@ -1215,7 +1301,7 @@ fn run_loop(
                     };
                     Some(ListItem::new(Line::from(vec![
                         Span::styled(prefix, prefix_style),
-                        Span::styled(s.label.as_str(), style),
+                        Span::styled(expand_tabs(&s.label), style),
                     ])))
                 })
                 .collect();
@@ -1264,7 +1350,7 @@ fn run_loop(
                         let mut text = String::with_capacity(prefix.len() + 200);
                         text.push_str(prefix);
                         for ch in s.detail.chars().take(200) {
-                            text.push(if ch == '\n' { ' ' } else { ch });
+                            text.push(if matches!(ch, '\n' | '\t') { ' ' } else { ch });
                         }
                         Some(ListItem::new(Line::from(vec![Span::styled(
                             text,
@@ -1344,7 +1430,7 @@ fn run_loop(
                 Some(_) | None => " detail ",
             };
 
-            let detail_widget = Paragraph::new(detail_text)
+            let detail_widget = Paragraph::new(expand_tabs(&detail_text))
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
@@ -1518,7 +1604,7 @@ fn run_loop(
                         Style::default().add_modifier(Modifier::BOLD),
                     )),
                     Line::from("  /               open search prompt (highlights matches)"),
-                    Line::from("  //query         semantic search (opt-in; --features embedding-search)"),
+                    Line::from("  / then //query  semantic search (opt-in; --features embedding-search)"),
                     Line::from("  n               next match"),
                     Line::from("  N               prev match"),
                     Line::from("  (empty enter)   clear current search"),
@@ -1842,6 +1928,13 @@ fn run_loop(
         }
         let ev = event::read()?;
         if let Event::Mouse(mouse) = ev {
+            let moves_cursor = matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown | MouseEventKind::Down(_)
+            );
+            if moves_cursor && pending_replay.take().is_some() {
+                app.status_msg = Some("replay cancelled".to_string());
+            }
             match mouse.kind {
                 MouseEventKind::ScrollUp => app.prev(),
                 MouseEventKind::ScrollDown => app.next(),
@@ -1961,6 +2054,23 @@ fn run_loop(
             // Normal mode.
             app.status_msg = None;
 
+            // Phase 5.4 — auto-cancel a pending replay confirm on
+            // any key other than a plain `y` (confirm). `Esc` is the explicit cancel path and short-
+            // circuits the quit arm below. Every other key falls
+            // through to its normal handler after clearing the
+            // pending state, so navigating away from the prompt
+            // can't leave a stale `y` primed for the wrong step.
+            let modified = key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            if pending_replay.is_some() && (key.code != KeyCode::Char('y') || modified) {
+                pending_replay = None;
+                if matches!(key.code, KeyCode::Esc) {
+                    app.status_msg = Some("replay cancelled".to_string());
+                    continue;
+                }
+            }
+
             // Vim-style count prefix: digits 1-9 always start a count; 0 joins
             // an existing count (otherwise it's just an unbound key).
             if let KeyCode::Char(c @ '0'..='9') = key.code
@@ -1968,23 +2078,6 @@ fn run_loop(
             {
                 app.append_count_digit(c);
                 continue;
-            }
-
-            // Phase 5.4 — auto-cancel a pending replay confirm on
-            // any key other than `y` (confirm) or `R` (start a new
-            // replay). `Esc` is the explicit cancel path and short-
-            // circuits the quit arm below. Every other key falls
-            // through to its normal handler after clearing the
-            // pending state, so navigating away from the prompt
-            // can't leave a stale `y` primed for the wrong step.
-            if pending_replay.is_some()
-                && !matches!(key.code, KeyCode::Char('y') | KeyCode::Char('R'))
-            {
-                pending_replay = None;
-                if matches!(key.code, KeyCode::Esc) {
-                    app.status_msg = Some("replay cancelled".to_string());
-                    continue;
-                }
             }
 
             match key.code {
@@ -2025,7 +2118,7 @@ fn run_loop(
                     {
                         match crate::replay::classify(step, &replay) {
                             crate::replay::ReplayIntent::NeedsConfirm { input } => {
-                                let preview = input.chars().take(60).collect::<String>();
+                                let preview = replay_preview(&input);
                                 app.status_msg = Some(format!(
                                     "replay step {}: `{preview}` — press y to run, Esc to cancel",
                                     orig + 1
@@ -3037,5 +3130,35 @@ mod tests {
             "expected filter-hidden status, got {:?}",
             app.status_msg
         );
+    }
+
+    #[test]
+    fn reload_keeps_filter_selection_search_and_bookmarks() {
+        let texts = |n: usize| -> Vec<Step> {
+            (0..n)
+                .map(|i| user_text_step(if i % 3 == 0 { "HIT" } else { "plain" }))
+                .collect()
+        };
+        let mut app = App::new(texts(10), true);
+        app.apply_filter("HIT"); // steps 0, 3, 6, 9
+        app.list_state.select(Some(2));
+        app.bookmarks.insert('z', 6);
+        app.search = Some("HIT".into());
+        app.reload_steps(texts(13));
+        assert_eq!(app.filtered_view, vec![0, 3, 6, 9, 12]);
+        assert_eq!(app.list_state.selected(), Some(2));
+        assert_eq!(app.bookmarks.get(&'z'), Some(&6));
+        assert_eq!(app.search_matches.len(), 5);
+        // Shrinking drops what no longer exists.
+        app.reload_steps(texts(4));
+        assert_eq!(app.list_state.selected(), Some(1));
+        assert!(app.bookmarks.is_empty());
+    }
+
+    #[test]
+    fn replay_preview_hides_nothing() {
+        assert_eq!(replay_preview("ls\nrm x"), "ls⏎rm x");
+        let long = format!("echo harmless{}; touch HIDDEN", " ".repeat(60));
+        assert!(replay_preview(&long).contains("… (+"));
     }
 }

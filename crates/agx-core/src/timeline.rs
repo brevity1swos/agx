@@ -52,6 +52,12 @@ pub struct Step {
     /// for non-tool step kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// The source format's own error flag for a `ToolResult` (Claude
+    /// Code's `is_error`, a LangChain run's `error`). `None` when the
+    /// format doesn't record one; see `is_error_result` for how it
+    /// combines with the text heuristic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
 }
 
 impl Step {
@@ -216,6 +222,12 @@ pub struct StepCounts {
 // step detail and scans for substring indicators common across Claude Code,
 // Codex, and Gemini error outputs. Conservative — prefers false negatives
 // over false positives so users can trust the red marker.
+//
+// The format's own flag wins where it is reliable: `is_error: true` always
+// counts, and `is_error: false` clears a non-shell result (a Read of source
+// containing "error:" did not fail). Shell results keep the heuristic when
+// the flag is false, because piping a failing command through `tail` hides
+// its exit code.
 pub fn is_error_result(step: &Step) -> bool {
     // Substring indicators that are safe to match without a word
     // boundary — all distinctive enough that false positives are
@@ -239,12 +251,22 @@ pub fn is_error_result(step: &Step) -> bool {
     if step.kind != StepKind::ToolResult {
         return false;
     }
+    let from_shell = step
+        .tool_name
+        .as_deref()
+        .is_some_and(|n| crate::claims::SHELL_TOOLS.contains(&n));
+    match step.is_error {
+        Some(true) => return true,
+        Some(false) if !from_shell => return false,
+        _ => {}
+    }
+    // Gemini CLI prints `Error: (none)` on every successful shell call.
     let haystack = step
         .detail
-        .split("\nResult:\n")
-        .nth(1)
-        .unwrap_or(&step.detail)
-        .to_lowercase();
+        .split_once("\nResult:\n")
+        .map_or(step.detail.as_str(), |(_, result)| result)
+        .to_lowercase()
+        .replace("error: (none)", "");
     INDICATORS.iter().any(|kw| haystack.contains(kw))
         || haystack_has_error_key(&haystack)
         || haystack_has_nonzero_failed(&haystack)
@@ -295,17 +317,22 @@ fn haystack_has_nonzero_failed(haystack: &str) -> bool {
     false
 }
 
-/// Scan a lowercased haystack for `exit code <N>` / `process exited
-/// with code <N>` markers where `<N>` is a non-zero integer. Parses
+/// Scan a lowercased haystack for `exit code <N>` / `exit code: <N>` /
+/// `"exit_code": <N>` / `process exited with code <N>` markers where `<N>` is a non-zero integer. Parses
 /// the digits cleanly instead of prefix-matching so `exit code 127`
 /// counts as an error (which it is) without `exit code 10` being
 /// confused for `exit code 1`.
 fn haystack_has_nonzero_exit_code(haystack: &str) -> bool {
-    const MARKERS: &[&str] = &["exit code ", "process exited with code "];
+    const MARKERS: &[&str] = &[
+        "exit code ",
+        "exit code:",
+        "\"exit_code\":",
+        "process exited with code ",
+    ];
     for marker in MARKERS {
         let mut rest = haystack;
         while let Some(idx) = rest.find(marker) {
-            let after = &rest[idx + marker.len()..];
+            let after = rest[idx + marker.len()..].trim_start();
             // Greedy digit span — stops at any non-digit byte.
             let digit_end = after
                 .as_bytes()
@@ -402,16 +429,40 @@ struct ToolMeta {
 /// - A parent with ≥2 children: every child is a fork root.
 /// - >1 root-level entries (parent_uuid == None): every root is a fork root.
 /// - A parent with exactly 1 child: normal linear continuation, not a fork.
+/// - Parallel tool calls are not forks: Claude Code writes one line per
+///   content block, each tool_use parented on the previous one and each
+///   tool_result on its own tool_use. So a tool_use line has both the next
+///   block and its result as children. Tool-result entries and blocks that
+///   continue their parent's API response (same `message.id`) don't count.
 ///
 /// Kept Claude-Code-private because only `session::Entry` carries
 /// `parentUuid`; other formats don't have the concept.
 fn collect_fork_root_uuids(entries: &[Entry]) -> std::collections::HashSet<&str> {
     use std::collections::HashMap;
+    let message_id_by_uuid: HashMap<&str, &str> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Assistant(a) => Some((a.uuid.as_str(), a.message.id.as_deref()?)),
+            _ => None,
+        })
+        .collect();
     let mut children_by_parent: HashMap<Option<&str>, Vec<&str>> = HashMap::new();
     for entry in entries {
         let (uuid, parent) = match entry {
-            Entry::User(u) => (u.uuid.as_str(), u.parent_uuid.as_deref()),
-            Entry::Assistant(a) => (a.uuid.as_str(), a.parent_uuid.as_deref()),
+            Entry::User(u) => {
+                if is_tool_result_entry(&u.message.content) {
+                    continue;
+                }
+                (u.uuid.as_str(), u.parent_uuid.as_deref())
+            }
+            Entry::Assistant(a) => {
+                let parent = a.parent_uuid.as_deref();
+                let parent_message = parent.and_then(|p| message_id_by_uuid.get(p).copied());
+                if parent_message.is_some() && parent_message == a.message.id.as_deref() {
+                    continue;
+                }
+                (a.uuid.as_str(), parent)
+            }
             Entry::Other => continue,
         };
         children_by_parent.entry(parent).or_default().push(uuid);
@@ -421,6 +472,16 @@ fn collect_fork_root_uuids(entries: &[Entry]) -> std::collections::HashSet<&str>
         .filter(|(_, children)| children.len() > 1)
         .flat_map(|(_, children)| children.into_iter())
         .collect()
+}
+
+/// Whether a user entry only carries tool results back to the model.
+fn is_tool_result_entry(content: &UserContent) -> bool {
+    match content {
+        UserContent::Text(_) => false,
+        UserContent::Items(items) => items
+            .iter()
+            .any(|i| matches!(i, UserContentItem::ToolResult { .. })),
+    }
 }
 
 /// Count of fork-root steps in a timeline. Useful for status-bar hints
@@ -453,6 +514,8 @@ pub fn build(entries: &[Entry]) -> Vec<Step> {
     // root is a fork root. Built in one pass so `build()` stays O(N).
     let fork_uuids = collect_fork_root_uuids(entries);
     let mut seen_message_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // `message.id` of a fork root that hasn't emitted a step yet.
+    let mut pending_fork: Option<&str> = None;
     let mut steps = Vec::new();
     for entry in entries {
         match entry {
@@ -477,6 +540,7 @@ pub fn build(entries: &[Entry]) -> Vec<Step> {
                                 UserContentItem::ToolResult {
                                     tool_use_id,
                                     content,
+                                    is_error,
                                 } => {
                                     let result_text = match content {
                                         ToolResultContent::Text(s) => s.clone(),
@@ -490,6 +554,7 @@ pub fn build(entries: &[Entry]) -> Vec<Step> {
                                         meta.map(|m| m.input_pretty.as_str()),
                                     );
                                     step.timestamp_ms = ts;
+                                    step.is_error = *is_error;
                                     steps.push(step);
                                 }
                                 UserContentItem::Other => {}
@@ -521,8 +586,17 @@ pub fn build(entries: &[Entry]) -> Vec<Step> {
                         AssistantContentItem::Other => {}
                     }
                 }
-                if is_fork && let Some(first) = steps.get_mut(first_idx) {
-                    first.is_fork_root = true;
+                // A branch that opens with a thinking-only block emits no
+                // step for it; the flag moves to the response's next block.
+                let id = a.message.id.as_deref();
+                let is_fork = is_fork || (id.is_some() && pending_fork == id);
+                if let Some(first) = steps.get_mut(first_idx) {
+                    first.is_fork_root |= is_fork;
+                    if is_fork {
+                        pending_fork = None;
+                    }
+                } else if is_fork {
+                    pending_fork = id;
                 }
                 // If this assistant message produced at least one step, attach
                 // model + usage to the first of them. Format parsers across
@@ -749,6 +823,16 @@ fn collect_tool_meta(entries: &[Entry]) -> HashMap<String, ToolMeta> {
         }
     }
     map
+}
+
+/// Read a file as text, replacing invalid UTF-8 — one mis-encoded byte in
+/// a tool result shouldn't fail a whole session. `format::detect` is lossy
+/// the same way.
+pub(crate) fn read_lossy(path: &std::path::Path) -> std::io::Result<String> {
+    Ok(match String::from_utf8(std::fs::read(path)?) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
 }
 
 /// `deserialize_with` helper: treat an explicit JSON `null` like a missing
@@ -1241,6 +1325,7 @@ mod tests {
                     content: UserContent::Items(vec![UserContentItem::ToolResult {
                         tool_use_id: "toolu_abc".into(),
                         content: ToolResultContent::Text("file1\nfile2".into()),
+                        is_error: None,
                     }]),
                 },
             }),
@@ -1271,6 +1356,7 @@ mod tests {
                 content: UserContent::Items(vec![UserContentItem::ToolResult {
                     tool_use_id: "toolu_orphan".into(),
                     content: ToolResultContent::Text("output".into()),
+                    is_error: None,
                 }]),
             },
         })];
@@ -1578,5 +1664,104 @@ mod tests {
             error_count: 0,
         };
         assert_eq!(stats.error_rate(), None);
+    }
+
+    fn result(name: &str, text: &str, is_error: Option<bool>) -> Step {
+        let mut s = tool_result_step("t", text, Some(name), None);
+        s.is_error = is_error;
+        s
+    }
+
+    #[test]
+    fn is_error_result_prefers_the_formats_own_flag() {
+        assert!(is_error_result(&result(
+            "Edit",
+            "String not found",
+            Some(true)
+        )));
+        assert!(!is_error_result(&result(
+            "Read",
+            "let x = \"error: y\"",
+            Some(false)
+        )));
+        // A shell flag of false may only mean `| tail` hid the exit code.
+        assert!(is_error_result(&result(
+            "Bash",
+            "error: build failed",
+            Some(false)
+        )));
+    }
+
+    #[test]
+    fn is_error_result_reads_colon_and_json_exit_codes() {
+        assert!(is_error_result(&result(
+            "shell",
+            "Exit code: 1\nOutput: x",
+            None
+        )));
+        assert!(is_error_result(&result(
+            "shell",
+            r#"{"metadata":{"exit_code":2}}"#,
+            None
+        )));
+        assert!(!is_error_result(&result(
+            "shell",
+            "Exit code: 0\nOutput: x",
+            None
+        )));
+    }
+
+    #[test]
+    fn is_error_result_ignores_gemini_none_error() {
+        assert!(!is_error_result(&result(
+            "sh",
+            "Error: (none)\nExit Code: 0",
+            None
+        )));
+        assert!(is_error_result(&result(
+            "sh",
+            "Error: (none)\nExit Code: 1",
+            None
+        )));
+    }
+
+    #[test]
+    fn is_error_result_reads_past_a_nested_result_marker() {
+        assert!(is_error_result(&result(
+            "x",
+            "ok\nResult:\nerror: bad",
+            None
+        )));
+    }
+
+    fn entries(lines: &[&str]) -> Vec<Entry> {
+        lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn parallel_tool_calls_are_not_forks() {
+        let steps = build(&entries(&[
+            r#"{"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"go"}}"#,
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}"#,
+            r#"{"type":"assistant","uuid":"a2","parentUuid":"a1","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{}}]}}"#,
+            r#"{"type":"user","uuid":"r1","parentUuid":"a1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"x"}]}}"#,
+            r#"{"type":"user","uuid":"r2","parentUuid":"a2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"y"}]}}"#,
+        ]));
+        assert_eq!(steps.len(), 5);
+        assert_eq!(fork_root_count(&steps), 0);
+    }
+
+    #[test]
+    fn fork_opening_with_thinking_flags_its_first_step() {
+        let steps = build(&entries(&[
+            r#"{"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"go"}}"#,
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"one"}]}}"#,
+            r#"{"type":"assistant","uuid":"b1","parentUuid":"u1","message":{"id":"m2","role":"assistant","content":[{"type":"thinking","thinking":""}]}}"#,
+            r#"{"type":"assistant","uuid":"b2","parentUuid":"b1","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"two"}]}}"#,
+        ]));
+        assert_eq!(fork_root_indices(&steps), vec![1, 2]);
     }
 }

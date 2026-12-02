@@ -42,7 +42,7 @@ use anyhow::{Context, Result};
 use std::path::Path;
 
 pub fn load(path: &Path) -> Result<Vec<Step>> {
-    let content = std::fs::read_to_string(path)
+    let content = crate::timeline::read_lossy(path)
         .with_context(|| format!("reading Vercel AI SDK session: {}", path.display()))?;
     let root: serde_json::Value = serde_json::from_str(&content)
         .with_context(|| format!("parsing Vercel AI SDK session: {}", path.display()))?;
@@ -215,14 +215,28 @@ fn extract_usage(obj: &serde_json::Value) -> Option<Usage> {
         }
         None
     };
-    let usage = Usage {
-        // AI SDK v5+ renamed to inputTokens/outputTokens; v4 uses
-        // promptTokens/completionTokens. Accept both.
-        tokens_in: get(&["promptTokens", "inputTokens"]),
-        tokens_out: get(&["completionTokens", "outputTokens"]),
-        cache_read: get(&["cachedInputTokens", "cacheReadInputTokens"]),
-        cache_create: get(&["cacheCreationInputTokens"]),
-        cache_create_1h: None,
+    // AI SDK v5+ renamed to inputTokens/outputTokens; v4 uses
+    // promptTokens/completionTokens. Accept both.
+    let prompt = get(&["promptTokens", "inputTokens"]);
+    let output = get(&["completionTokens", "outputTokens"]);
+    let cached = get(&["cachedInputTokens"]);
+    // `cachedInputTokens` is part of the input count for OpenAI and Google
+    // models; the Anthropic provider reports uncached input separately.
+    let inclusive = cached.is_some()
+        && !extract_model(obj).is_some_and(|m| m.to_lowercase().contains("claude"));
+    let usage = if inclusive {
+        Usage {
+            cache_create: get(&["cacheCreationInputTokens"]),
+            ..Usage::from_cache_inclusive(prompt, cached, output)
+        }
+    } else {
+        Usage {
+            tokens_in: prompt,
+            tokens_out: output,
+            cache_read: cached.or_else(|| get(&["cacheReadInputTokens"])),
+            cache_create: get(&["cacheCreationInputTokens"]),
+            cache_create_1h: None,
+        }
     };
     // All-zero is sentinel for "no LLM call on this step". Treat as None
     // so downstream display / corpus sums don't pretend it's a real
@@ -474,5 +488,19 @@ mod tests {
         assert_eq!(steps[2].kind, StepKind::ToolResult);
         assert!(steps[2].detail.contains("\"query\": \"rust\""));
         assert!(steps[2].detail.contains("\"hits\": 42"));
+    }
+
+    #[test]
+    fn cached_input_is_subtracted_except_for_claude() {
+        let usage = |model: &str| {
+            extract_usage(&serde_json::json!({
+                "usage": {"inputTokens": 1000, "cachedInputTokens": 800, "outputTokens": 5},
+                "response": {"modelId": model},
+            }))
+            .unwrap()
+        };
+        assert_eq!(usage("gpt-5").tokens_in, Some(200));
+        assert_eq!(usage("gpt-5").cache_read, Some(800));
+        assert_eq!(usage("claude-sonnet-4-5").tokens_in, Some(1000));
     }
 }
