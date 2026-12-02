@@ -97,6 +97,7 @@ pub fn scan_with_step(text: &str, step_index: usize) -> Vec<Match> {
         (Category::GithubToken, "ghu_", 36),
         (Category::GithubToken, "ghs_", 36),
         (Category::GithubToken, "ghr_", 36),
+        (Category::GithubToken, "github_pat_", 36),
         (Category::AnthropicKey, "sk-ant-", 32),
     ];
     for &(cat, prefix, min_tail) in PREFIXES {
@@ -120,6 +121,7 @@ pub fn scan_with_step(text: &str, step_index: usize) -> Vec<Match> {
         "-----BEGIN DSA PRIVATE KEY-----",
         "-----BEGIN EC PRIVATE KEY-----",
         "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
     ];
     for header in SSH_HEADERS {
         if text.contains(header) {
@@ -139,15 +141,37 @@ pub fn scan_with_step(text: &str, step_index: usize) -> Vec<Match> {
     out
 }
 
-/// Scan every step's `detail` and `label`, returning all matches
-/// indexed by step position. Convenience wrapper for the CLI
+/// Scan every step's `detail` and `label`, returning the distinct matches
+/// of each step, indexed by step position. Convenience wrapper for the CLI
 /// dispatcher in main.rs.
+///
+/// The label is a truncated preview of the detail, so its matches only
+/// count for categories the detail had none of. Tool inputs are stored as
+/// JSON; escapes are decoded first so `\nalice@…` isn't read as `nalice@…`.
 #[must_use]
 pub fn scan_steps(steps: &[crate::timeline::Step]) -> Vec<Match> {
     let mut all = Vec::new();
     for (i, step) in steps.iter().enumerate() {
-        all.extend(scan_with_step(&step.detail, i));
-        all.extend(scan_with_step(&step.label, i));
+        let detail = step
+            .detail
+            .replace("\\n", "\n")
+            .replace("\\t", "\t")
+            .replace("\\\"", "\"");
+        let mut found: Vec<Match> = Vec::new();
+        for m in scan_with_step(&detail, i) {
+            if !found
+                .iter()
+                .any(|f| f.category == m.category && f.snippet == m.snippet)
+            {
+                found.push(m);
+            }
+        }
+        for m in scan_with_step(&step.label, i) {
+            if !found.iter().any(|f| f.category == m.category) {
+                found.push(m);
+            }
+        }
+        all.extend(found);
     }
     all
 }
@@ -198,7 +222,9 @@ fn scan_openai_key(text: &str, step_index: usize, out: &mut Vec<Match>) {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i + 3 <= bytes.len() {
-        if &bytes[i..i + 3] == b"sk-" {
+        // A token byte before it means a word like `task-…`, not a key.
+        let at_boundary = i == 0 || !is_token_byte(bytes[i - 1]);
+        if at_boundary && &bytes[i..i + 3] == b"sk-" {
             // Reject the Anthropic prefix.
             if bytes[i..].starts_with(b"sk-ant-") {
                 i += 1;
@@ -486,5 +512,28 @@ mod tests {
     #[test]
     fn empty_input_returns_no_matches() {
         assert!(scan("").is_empty());
+    }
+
+    #[test]
+    fn scan_steps_reports_each_value_once_per_step() {
+        let steps = [crate::timeline::user_text_step("mail alice@example.com")];
+        assert_eq!(scan_steps(&steps).len(), 1);
+    }
+
+    #[test]
+    fn scan_steps_decodes_json_escapes() {
+        let step = crate::timeline::tool_use_step(
+            "t",
+            "Bash",
+            r#"{"command": "echo hi\nalice@example.com"}"#,
+        );
+        let found = scan_steps(&[step]);
+        assert_eq!(found[0].snippet, "alice@example.com");
+    }
+
+    #[test]
+    fn hyphenated_words_are_not_openai_keys() {
+        assert!(scan("task-management-system-for-distributed-teams").is_empty());
+        assert_eq!(scan(&format!("key=sk-{}", "a".repeat(40))).len(), 1);
     }
 }

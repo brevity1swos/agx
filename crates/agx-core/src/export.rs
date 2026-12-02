@@ -10,7 +10,10 @@
 //! Field renames or removals count as breaking changes.
 
 use crate::annotations::Annotations;
-use crate::timeline::{SessionTotals, Step, StepKind};
+use crate::timeline::{
+    SessionTotals, Step, StepKind, assistant_text_step, tool_result_step, tool_use_step,
+    user_text_step,
+};
 use anyhow::Result;
 use serde::Serialize;
 
@@ -314,39 +317,55 @@ fn html_escape(s: &str) -> String {
 
 /// Apply literal-substring redactions to a string. Every entry in
 /// `patterns` gets replaced with `[REDACTED]` wherever it appears.
-/// Order preserves the caller's list; each pattern is applied in
-/// turn so later redactions operate on the already-redacted text.
+/// Tool inputs are stored as JSON, so each pattern also matches in its
+/// JSON-escaped form (once, and twice for JSON nested in a JSON string).
+/// Every match is located in the original text and overlapping matches
+/// are masked as one span, so pattern order never leaves a tail behind.
 ///
 /// The `--redact` flag takes a `Vec<String>` that agx populates from
 /// the CLI; this helper is the single point where masking happens so
 /// every export format gets identical behavior.
 pub fn apply_redactions(text: &str, patterns: &[String]) -> String {
-    let mut out = text.to_string();
-    for pat in patterns {
-        if pat.is_empty() {
-            continue;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for pat in patterns.iter().filter(|p| !p.is_empty()) {
+        let escaped = json_escaped(pat);
+        let mut forms = vec![pat.clone(), json_escaped(&escaped), escaped];
+        forms.sort();
+        forms.dedup();
+        for form in &forms {
+            spans.extend(text.match_indices(form).map(|(i, m)| (i, i + m.len())));
         }
-        out = out.replace(pat, "[REDACTED]");
     }
+    spans.sort_unstable();
+
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    let mut spans = spans.into_iter().peekable();
+    while let Some((start, mut end)) = spans.next() {
+        while let Some((_, next_end)) = spans.next_if(|&(next, _)| next < end) {
+            end = end.max(next_end);
+        }
+        out.push_str(&text[pos..start]);
+        out.push_str("[REDACTED]");
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
     out
 }
 
-/// Extract the "Input:" section of a tool_use or tool_result step's
-/// detail string. The step constructors produce a deterministic format
-/// (`Tool: X\nID: Y\n\nInput:\n{input}\n\n...`) so this is safe to
-/// parse back out. Falls back to an empty string when the section is
-/// missing (e.g. a tool_result without captured input).
+/// `s` as it appears inside a JSON string, without the quotes.
+fn json_escaped(s: &str) -> String {
+    let quoted = serde_json::Value::from(s).to_string();
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+/// Extract the "Input:" section of a tool_use step's detail string, which
+/// is everything after the marker: `Tool: X\nID: Y\n\nInput:\n{input}`.
+/// Blank lines inside a raw (non-JSON) input belong to it.
 fn extract_input_section(detail: &str) -> String {
-    // Split at the "Input:\n" marker; grab everything up to the next
-    // blank line or the "Result:" marker (whichever comes first).
-    let Some(after_input) = detail.split_once("\nInput:\n").map(|(_, s)| s) else {
-        return String::new();
-    };
-    let end = after_input
-        .find("\n\nResult:\n")
-        .or_else(|| after_input.find("\n\n"))
-        .unwrap_or(after_input.len());
-    after_input[..end].to_string()
+    detail
+        .split_once("\nInput:\n")
+        .map_or_else(String::new, |(_, s)| s.to_string())
 }
 
 /// Extract the "Result:" section of a tool_result step's detail. Same
@@ -409,26 +428,52 @@ pub fn redacted_steps(steps: &[Step], patterns: &[String]) -> Vec<Step> {
         .iter()
         .map(|s| {
             let mut c = s.clone();
-            c.label = apply_redactions(&c.label, patterns);
             c.detail = apply_redactions(&c.detail, patterns);
             // Every string field the exporters serialize — JSON and
             // trajectory output emit these verbatim.
             c.tool_name = c.tool_name.map(|t| apply_redactions(&t, patterns));
             c.model = c.model.map(|m| apply_redactions(&m, patterns));
             c.tool_call_id = c.tool_call_id.map(|id| apply_redactions(&id, patterns));
+            // Labels are truncated previews, so a secret can be cut short
+            // there and no longer match. Rebuild instead of masking.
+            let changed = c.detail != s.detail
+                || c.tool_name != s.tool_name
+                || c.tool_call_id != s.tool_call_id;
+            c.label = if changed {
+                apply_redactions(&rebuilt_label(&c), patterns)
+            } else {
+                apply_redactions(&c.label, patterns)
+            };
             c
         })
         .collect()
 }
 
+/// The label the step constructors would give this step's current fields.
+fn rebuilt_label(step: &Step) -> String {
+    let id = step.tool_call_id.as_deref().unwrap_or("");
+    let name = step.tool_name.as_deref();
+    match step.kind {
+        StepKind::UserText => user_text_step(&step.detail).label,
+        StepKind::AssistantText => assistant_text_step(&step.detail).label,
+        StepKind::ToolUse => tool_use_step(id, name.unwrap_or("(unknown)"), "").label,
+        StepKind::ToolResult => {
+            tool_result_step(id, &extract_result_section(&step.detail), name, None).label
+        }
+    }
+}
+
 /// Render a session as one-line OpenAI fine-tuning JSONL. Emits a
 /// single JSON object per session (caller typically redirects to a
-/// `.jsonl` file). Each timeline step maps to one message:
+/// `.jsonl` file). Steps map to messages:
 ///
 /// - `UserText` → `{role: "user", content: …}`
 /// - `AssistantText` → `{role: "assistant", content: …}`
 /// - `ToolUse` → `{role: "assistant", tool_calls: [{id, type: "function", function: {name, arguments}}]}`
 /// - `ToolResult` → `{role: "tool", tool_call_id: …, content: …}`
+///
+/// Consecutive tool uses share one message: OpenAI requires each message
+/// with `tool_calls` to be followed by the replies to all of them.
 ///
 /// Steps without a `tool_call_id` (produced by parsers that don't
 /// track one, though the shared helpers always set it) get a synthetic
@@ -460,19 +505,23 @@ pub fn trajectory_openai(steps: &[Step]) -> Result<String> {
             }),
             StepKind::ToolUse => {
                 let input = extract_input_section(&step.detail);
-                messages.push(OpenaiMessage {
-                    role: "assistant",
-                    content: None,
-                    tool_calls: Some(vec![OpenaiToolCall {
-                        id: id.to_string(),
-                        type_: "function",
-                        function: OpenaiFunction {
-                            name: step.tool_name.clone().unwrap_or_default(),
-                            arguments: input,
-                        },
-                    }]),
-                    tool_call_id: None,
-                });
+                let call = OpenaiToolCall {
+                    id: id.to_string(),
+                    type_: "function",
+                    function: OpenaiFunction {
+                        name: step.tool_name.clone().unwrap_or_default(),
+                        arguments: input,
+                    },
+                };
+                match messages.last_mut().and_then(|m| m.tool_calls.as_mut()) {
+                    Some(calls) => calls.push(call),
+                    None => messages.push(OpenaiMessage {
+                        role: "assistant",
+                        content: None,
+                        tool_calls: Some(vec![call]),
+                        tool_call_id: None,
+                    }),
+                }
             }
             StepKind::ToolResult => {
                 let result = extract_result_section(&step.detail);
@@ -496,9 +545,7 @@ pub fn trajectory_openai(steps: &[Step]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::timeline::{
-        assistant_text_step, compute_session_totals, tool_use_step, user_text_step,
-    };
+    use crate::timeline::compute_session_totals;
 
     fn sample() -> (Vec<Step>, SessionTotals) {
         let mut a = assistant_text_step("hi there");
@@ -812,5 +859,66 @@ mod tests {
     #[test]
     fn extract_result_section_handles_missing_marker() {
         assert_eq!(extract_result_section("no result here"), "");
+    }
+
+    #[test]
+    fn redaction_covers_truncated_labels() {
+        let key = format!("sk-ant-api03-{}", "Ab1".repeat(20));
+        let text = format!("please use this api key to deploy right now: {key}");
+        let steps = [
+            user_text_step(&text),
+            tool_result_step("t", &text, Some("Bash"), None),
+        ];
+        for s in redacted_steps(&steps, std::slice::from_ref(&key)) {
+            assert!(!s.label.contains("sk-ant"), "{}", s.label);
+            assert!(!s.detail.contains("sk-ant"));
+        }
+    }
+
+    #[test]
+    fn redaction_matches_json_escaped_secrets() {
+        let secret = "pa\"ss\\w0rd\nline2";
+        let input = crate::timeline::pretty_json(&serde_json::json!({"command": secret}));
+        let nested = serde_json::json!({ "outer": input.clone() }).to_string();
+        for detail in [input, nested] {
+            let out = apply_redactions(&detail, &[secret.to_string()]);
+            assert!(!out.contains("w0rd"), "{out}");
+        }
+    }
+
+    #[test]
+    fn overlapping_needles_leave_no_tail() {
+        for order in [["sk-ant", "sk-ant-KEY"], ["sk-ant-KEY", "sk-ant"]] {
+            let out = apply_redactions("x sk-ant-KEY y", &order.map(String::from));
+            assert_eq!(out, "x [REDACTED] y");
+        }
+        let out = apply_redactions("abcd", &["abc".into(), "bcd".into()]);
+        assert_eq!(out, "[REDACTED]");
+    }
+
+    #[test]
+    fn trajectory_openai_keeps_whole_raw_arguments() {
+        let patch = "*** Begin Patch\n+one\n\n+two\n*** End Patch";
+        let out = trajectory_openai(&[tool_use_step("t", "apply_patch", patch)]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["messages"][0]["tool_calls"][0]["function"]["arguments"],
+            patch
+        );
+    }
+
+    #[test]
+    fn trajectory_openai_groups_parallel_calls() {
+        let out = trajectory_openai(&[
+            tool_use_step("a", "Read", "{}"),
+            tool_use_step("b", "Read", "{}"),
+            tool_result_step("a", "1", Some("Read"), None),
+            tool_result_step("b", "2", Some("Read"), None),
+        ])
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let messages = v["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["tool_calls"].as_array().unwrap().len(), 2);
     }
 }
