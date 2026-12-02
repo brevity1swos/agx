@@ -416,8 +416,15 @@ fn main() -> Result<()> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
 
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let mut input = stdin.lock();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if input.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        // Lossy: a stray byte must cost one request, not the server.
+        let line = String::from_utf8_lossy(&buf);
         if let Some(resp) = handle_line(&line, &cli.session) {
             writeln!(out, "{}", serde_json::to_string(&resp)?)?;
             out.flush()?;
@@ -426,24 +433,46 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Process one line of stdin. Returns `None` when no reply is due:
-/// blank lines and notifications.
+/// Process one line of stdin: a message, or (protocol 2025-03-26) a batch
+/// of them, answered with an array. Returns `None` when no reply is due:
+/// blank lines, notifications, and batches of only those.
+fn handle_line(line: &str, session: &std::path::Path) -> Option<Value> {
+    if line.trim().is_empty() {
+        return None;
+    }
+    let reply = |r: Response| json!(r);
+    let value: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        // We can't read the id of unparseable input, so per JSON-RPC
+        // the error goes back with id=null.
+        Err(e) => return Some(reply(err(Value::Null, -32700, format!("parse error: {e}")))),
+    };
+    match value {
+        Value::Array(batch) if batch.is_empty() => Some(reply(err(
+            Value::Null,
+            -32600,
+            "invalid request: empty batch",
+        ))),
+        Value::Array(batch) => {
+            let replies: Vec<Value> = batch
+                .iter()
+                .filter_map(|m| handle_message(m, session))
+                .map(reply)
+                .collect();
+            (!replies.is_empty()).then_some(Value::Array(replies))
+        }
+        message => handle_message(&message, session).map(reply),
+    }
+}
+
+/// Process one message. `None` when no reply is due.
 ///
 /// The request is inspected as a raw `Value` rather than deserialized
 /// into a struct with `id: Option<Value>`, because serde collapses an
 /// explicit `"id": null` into `None` — and JSON-RPC treats an absent
 /// id (notification, no reply) differently from a present-null id
 /// (request, reply with id null).
-fn handle_line(line: &str, session: &std::path::Path) -> Option<Response> {
-    if line.trim().is_empty() {
-        return None;
-    }
-    let value: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        // We can't read the id of unparseable input, so per JSON-RPC
-        // the error goes back with id=null.
-        Err(e) => return Some(err(Value::Null, -32700, format!("parse error: {e}"))),
-    };
+fn handle_message(value: &Value, session: &std::path::Path) -> Option<Response> {
     let Some(obj) = value.as_object() else {
         return Some(err(
             Value::Null,
@@ -451,6 +480,11 @@ fn handle_line(line: &str, session: &std::path::Path) -> Option<Response> {
             "invalid request: expected a JSON object",
         ));
     };
+
+    // A response to a request we never sent; replying would be an error.
+    if !obj.contains_key("method") && (obj.contains_key("result") || obj.contains_key("error")) {
+        return None;
+    }
 
     let id = obj.get("id");
     let id_ok = matches!(
@@ -512,7 +546,7 @@ mod tests {
 
     /// Run one line through the server and return the reply as JSON.
     fn reply(line: &str) -> Option<Value> {
-        handle_line(line, &fixture()).map(|r| serde_json::to_value(r).unwrap())
+        handle_line(line, &fixture())
     }
 
     fn error_code(v: &Value) -> i64 {
@@ -530,6 +564,20 @@ mod tests {
     #[test]
     fn notification_without_id_gets_no_reply() {
         assert!(reply(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+    }
+
+    #[test]
+    fn batches_are_answered_as_one_array() {
+        let r = reply(
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},42]"#,
+        )
+        .expect("reply");
+        let items = r.as_array().expect("array");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], json!(1));
+        assert_eq!(error_code(&items[1]), -32600);
+        assert_eq!(error_code(&reply("[]").expect("reply")), -32600);
+        assert!(reply(r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#).is_none());
     }
 
     #[test]
@@ -651,5 +699,11 @@ mod tests {
     fn unknown_method_is_method_not_found() {
         let r = reply(r#"{"jsonrpc":"2.0","id":1,"method":"nope"}"#).expect("reply");
         assert_eq!(error_code(&r), -32601);
+    }
+
+    #[test]
+    fn client_responses_get_no_reply() {
+        let line = r#"{"jsonrpc":"2.0","id":9,"result":{}}"#;
+        assert!(handle_line(line, std::path::Path::new("/nonexistent")).is_none());
     }
 }
