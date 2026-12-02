@@ -128,7 +128,33 @@ fn summary_exit_code_nonzero_on_missing_file() {
         .arg("assets/does_not_exist.jsonl")
         .output()
         .expect("failed to run agx");
-    assert!(!output.status.success(), "should fail on missing file");
+    assert_eq!(output.status.code(), Some(2), "errors exit 2");
+}
+
+#[test]
+fn fail_on_errored_gate_exits_one_and_errors_exit_two() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("s.jsonl"),
+        concat!(
+            r#"{"type":"response_item","payload":{"type":"function_call","call_id":"c","name":"shell","arguments":"{}"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"exit code: 1"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let code = |path: &std::path::Path| {
+        Command::new(agx_bin())
+            .args(["corpus", "--fail-on-errored"])
+            .arg(path)
+            .output()
+            .expect("failed to run agx")
+            .status
+            .code()
+    };
+    assert_eq!(code(dir.path()), Some(1));
+    assert_eq!(code(&dir.path().join("missing")), Some(2));
 }
 
 #[test]

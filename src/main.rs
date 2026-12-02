@@ -87,7 +87,14 @@ struct Cli {
     /// usernames that crept into shell output. Applies to every
     /// `--export` format, including tool names, model names, tool-call
     /// IDs, and annotation text.
-    #[arg(long, value_name = "NEEDLE")]
+    // The conflicts are needed too: clap waives `requires` when the required
+    // flag conflicts with one that is present.
+    #[arg(
+        long,
+        value_name = "NEEDLE",
+        requires = "export",
+        conflicts_with_all = ["summary", "diff", "scan_pii"]
+    )]
     redact: Vec<String>,
 
     /// Print load / parse / render timing breakdown to stderr. Hidden
@@ -249,8 +256,9 @@ struct CorpusArgs {
 
     /// Launch the interactive corpus TUI — session list + selected-session
     /// summary + drill-in to per-session step-through. Mutually exclusive
-    /// with `--json` / `--jsonl` (TUI owns the terminal).
-    #[arg(long, conflicts_with_all = ["json", "jsonl"])]
+    /// with `--json` / `--jsonl` / `--trajectory-stats` (TUI owns the
+    /// terminal).
+    #[arg(long, conflicts_with_all = ["json", "jsonl", "trajectory_stats"])]
     tui: bool,
 
     /// Emit one JSON object per session to stdout (line-delimited JSON,
@@ -554,7 +562,8 @@ fn print_claim_check(check: &agx::claims::ClaimCheck, pad: &str) {
     }
 }
 
-fn print_pii_scan(steps: &[Step]) {
+/// `index_map` gives original step indices when the session was sliced.
+fn print_pii_scan(steps: &[Step], index_map: Option<&[usize]>) {
     use std::collections::BTreeMap;
     let matches = pii::scan_steps(steps);
     if matches.is_empty() {
@@ -573,41 +582,26 @@ fn print_pii_scan(steps: &[Step]) {
         by_cat.len()
     );
     for (cat, hits) in &by_cat {
-        let first = hits.first().expect("non-empty by construction");
-        // Show up to 3 step indices so users can jump-to them via
-        // `--jump-to`. Truncated when > 3.
-        let step_preview: Vec<String> = hits
-            .iter()
-            .take(3)
-            .map(|h| format!("step {}", h.step_index + 1))
-            .collect();
-        let more = if hits.len() > 3 {
-            format!(" (+{} more)", hits.len() - 3)
-        } else {
-            String::new()
-        };
-        println!(
-            "  {cat:<24} {:>3} match(es)  [{}]{more}  eg: {}",
-            hits.len(),
-            step_preview.join(", "),
-            truncate_for_display(&first.snippet, 40),
-        );
+        println!("  {cat:<24} {:>3} match(es)", hits.len());
+        // Every distinct value in full, because each one is a `--redact`
+        // needle. Steps are 0-based original indices, as `--jump-to` takes.
+        let mut by_value: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for h in hits {
+            let orig = index_map
+                .and_then(|m| m.get(h.step_index).copied())
+                .unwrap_or(h.step_index);
+            by_value.entry(&h.snippet).or_default().push(orig);
+        }
+        for (value, at) in &by_value {
+            let mut preview: Vec<String> = at.iter().take(3).map(ToString::to_string).collect();
+            if at.len() > 3 {
+                preview.push(format!("+{} more", at.len() - 3));
+            }
+            println!("    {}  [step {}]", printable(value), preview.join(", "));
+        }
     }
     println!();
-    println!(
-        "agx: to scrub these, pipe back through `--redact <NEEDLE>` or `--export trajectory-openai --redact …`"
-    );
-}
-
-/// Truncate a string for terminal display, keeping the head and
-/// appending `…` when trimmed. Used by the PII scan output only.
-fn truncate_for_display(s: &str, n: usize) -> String {
-    let head: String = s.chars().take(n).collect();
-    if s.chars().count() > n {
-        format!("{head}…")
-    } else {
-        head
-    }
+    println!("agx: to scrub these, export with `--export <FORMAT> --redact <NEEDLE> …`");
 }
 
 fn print_diff(path_a: &Path, steps_a: &[Step], path_b: &Path, steps_b: &[Step]) {
@@ -688,8 +682,52 @@ fn print_diff(path_a: &Path, steps_a: &[Step], path_b: &Path, steps_b: &[Step]) 
     );
 }
 
-fn main() -> Result<()> {
+/// Let a closed stdout pipe (`agx … | head`) end the process quietly, as
+/// Unix filters do, instead of panicking in `println!`.
+fn exit_quietly_on_closed_pipe() {
+    #[cfg(unix)]
+    // SAFETY: runs on the main thread before any other is spawned, and
+    // SIG_DFL installs no handler code.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+impl Cli {
+    /// Whether this invocation only prints to stdout (no TUI).
+    fn prints_only(&self) -> bool {
+        match &self.command {
+            Some(Commands::Corpus(args)) => !args.tui,
+            Some(_) => true,
+            None => {
+                self.completions.is_some()
+                    || self.scan_pii
+                    || self.summary
+                    || self.export.is_some()
+                    || (self.diff.is_some() && !self.diff_tui)
+            }
+        }
+    }
+}
+
+/// Exit codes follow suite-conventions §2: 1 for a tripped `--fail-on-errored`
+/// gate, 2 for errors (clap already uses 2 for bad arguments).
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            let gate = e.downcast_ref::<corpus::ErroredGate>().is_some();
+            std::process::ExitCode::from(if gate { 1 } else { 2 })
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
+    if cli.prints_only() {
+        exit_quietly_on_closed_pipe();
+    }
 
     if let Some(shell) = cli.completions {
         let mut cmd = Cli::command();
@@ -721,7 +759,7 @@ fn main() -> Result<()> {
             dir: args.dir,
             filters,
             json: args.json,
-            no_cost: args.no_cost,
+            no_cost: cli.no_cost || args.no_cost,
             max_depth: args.max_depth,
             bench: args.bench,
             tui: args.tui,
@@ -811,7 +849,7 @@ fn main() -> Result<()> {
         // PII scan is a non-interactive mode that takes over stdout;
         // mutually compatible with slice flags (scan operates on the
         // already-sliced steps) but not with TUI or export flows.
-        print_pii_scan(&steps);
+        print_pii_scan(&steps, index_map.as_deref());
         return Ok(());
     }
 
@@ -913,16 +951,17 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let reload_fn: Option<Box<dyn Fn() -> Result<Vec<Step>>>> = if cli.live {
+    let reload_fn: Option<Box<tui::ReloadFn>> = if cli.live {
         let path = session_path.clone();
         // Re-apply the same slice on every reload, or the first poll
         // swaps the sliced view for the whole session.
         Some(Box::new(move || {
             let steps = load_session(&path)?;
             Ok(if sliced_any {
-                slice::slice_steps(steps, &range, after_ms, before_ms)
+                let (steps, map) = slice::slice_steps_indexed(steps, &range, after_ms, before_ms);
+                (steps, Some(map))
             } else {
-                steps
+                (steps, None)
             })
         }))
     } else {
@@ -935,16 +974,11 @@ fn main() -> Result<()> {
     // print a one-time stderr hint so the flag isn't silently a no-op
     // and proceed without notifications (same posture as the
     // semantic-search feature-off dispatch).
-    let notify_idle_ms = match cli.notify_on_idle.as_deref() {
-        Some(s) => match agx::slice::parse_duration_ms(s) {
-            Ok(ms) => Some(ms),
-            Err(e) => {
-                eprintln!("agx: ignoring --notify-on-idle `{s}`: {e}");
-                None
-            }
-        },
-        None => None,
-    };
+    let notify_idle_ms = cli
+        .notify_on_idle
+        .as_deref()
+        .map(slice::parse_duration_ms)
+        .transpose()?;
     if (cli.notify_on_error || notify_idle_ms.is_some()) && !cfg!(feature = "notifications") {
         eprintln!("agx: {}", agx::notify::FEATURE_DISABLED_MESSAGE);
     }

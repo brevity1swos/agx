@@ -10,7 +10,7 @@
 //!
 //! `fastembed` pulls in `ort` (ONNX Runtime) + `tokenizers` + `hf-hub` for
 //! the first-run model download. That's tens of MB of binary and a one-time
-//! ~90MB model fetch to `~/.cache/agx/embeddings/`. Users who just want to
+//! ~90MB model fetch to `~/.cache/fastembed/`. Users who just want to
 //! browse traces shouldn't pay that cost. Gating on a Cargo feature keeps
 //! the default binary lean (the core budget is <5MB per ROADMAP phase 4
 //! acceptance) and lets power users opt in.
@@ -18,12 +18,12 @@
 //! # Fallback behavior
 //!
 //! Without the feature:
-//! - `rank(..)` returns `None` immediately (no deps pulled, no work done).
+//! - `rank(..)` returns `Ok(None)` immediately (no deps pulled, no work done).
 //! - The TUI reads `FEATURE_DISABLED_MESSAGE` into `status_msg`, which
 //!   tells users exactly how to rebuild agx to enable semantic search.
 //!
 //! With the feature:
-//! - `rank(..)` returns `Some(Vec<usize>)` containing original step indices
+//! - `rank(..)` returns `Ok(Some(Vec<usize>))` containing original step indices
 //!   sorted by similarity (descending), capped at `MAX_RESULTS`.
 //! - First call triggers model load (one-time, may block the UI for a
 //!   few seconds on cold cache).
@@ -47,45 +47,37 @@ pub const FEATURE_DISABLED_MESSAGE: &str = "semantic search not compiled in — 
 /// Rank steps by semantic similarity to `query`.
 ///
 /// Returns:
-/// - `Some(indices)` when the feature is on. Indices are into `steps`
+/// - `Ok(Some(indices))` when the feature is on. Indices are into `steps`
 ///   (original order), sorted most-similar-first, capped at `MAX_RESULTS`.
-///   `Some(vec![])` (empty) when nothing cleared the similarity threshold.
-/// - `None` when the feature is off. Callers should surface
+///   `Ok(Some(vec![]))` (empty) when nothing cleared the similarity threshold.
+/// - `Ok(None)` when the feature is off. Callers should surface
 ///   `FEATURE_DISABLED_MESSAGE` in that case.
+///
+/// # Errors
+/// The model can't be loaded (e.g. the first-run download failed) or an
+/// embedding call fails. A later call retries the load.
 #[cfg(not(feature = "embedding-search"))]
-pub fn rank(_query: &str, _steps: &[Step]) -> Option<Vec<usize>> {
-    None
+#[allow(clippy::unnecessary_wraps)] // same signature as the feature-on build
+pub fn rank(_query: &str, _steps: &[Step]) -> anyhow::Result<Option<Vec<usize>>> {
+    Ok(None)
 }
 
 #[cfg(feature = "embedding-search")]
-pub fn rank(query: &str, steps: &[Step]) -> Option<Vec<usize>> {
-    real::rank(query, steps)
+pub fn rank(query: &str, steps: &[Step]) -> anyhow::Result<Option<Vec<usize>>> {
+    real::rank(query, steps).map(Some)
 }
 
 #[cfg(feature = "embedding-search")]
 mod real {
     use super::{MAX_RESULTS, Step};
+    use anyhow::{Context, Result};
     use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Mutex, PoisonError};
 
     /// Process-wide model handle. Initialized on first call, reused for the
-    /// rest of the session. A `Mutex` lets the embed call borrow `&mut`
-    /// (fastembed's API shape) without keeping a raw `Cell`.
-    static MODEL: OnceLock<Mutex<TextEmbedding>> = OnceLock::new();
-
-    fn model() -> &'static Mutex<TextEmbedding> {
-        MODEL.get_or_init(|| {
-            let init = InitOptions::new(EmbeddingModel::AllMiniLML6V2);
-            // Panic here would kill the TUI with a bad terminal state,
-            // so fall back to a helpful error surfaced via unwrap_or_else
-            // at the rank() call site. This is stored lazily — if the
-            // first model init fails we won't cache the failure, so the
-            // next call retries. That's a fine default for a local CLI.
-            let model = TextEmbedding::try_new(init)
-                .expect("fastembed failed to initialize — check ~/.cache/agx/ writability");
-            Mutex::new(model)
-        })
-    }
+    /// rest of the session. A failed load leaves it empty so the next
+    /// call retries.
+    static MODEL: Mutex<Option<TextEmbedding>> = Mutex::new(None);
 
     /// Produce one input string per step for the embedder. Labels are short
     /// and semantically dense; details include the full tool call / result
@@ -113,27 +105,27 @@ mod real {
         dot
     }
 
-    pub(super) fn rank(query: &str, steps: &[Step]) -> Option<Vec<usize>> {
+    pub(super) fn rank(query: &str, steps: &[Step]) -> Result<Vec<usize>> {
         let query = query.trim();
         if query.is_empty() || steps.is_empty() {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
-        let lock = model().lock().ok()?;
-        // Small cell — re-lock each time, so the mutex guard drops
-        // between embed calls. Single-threaded context today (the TUI
-        // event loop), but the shape doesn't preclude future parallel
-        // use.
-        let query_vec = {
-            let mut m = lock;
-            m.embed(vec![query.to_string()], None).ok()?
+        let mut guard = MODEL.lock().unwrap_or_else(PoisonError::into_inner);
+        let model = match &mut *guard {
+            Some(m) => m,
+            empty => empty.insert(
+                TextEmbedding::try_new(InitOptions::new(EmbeddingModel::AllMiniLML6V2))
+                    .context("loading the embedding model")?,
+            ),
         };
-        let q = query_vec.into_iter().next()?;
-
+        let q = model
+            .embed(vec![query.to_string()], None)
+            .context("embedding the query")?
+            .into_iter()
+            .next()
+            .context("embedder returned nothing for the query")?;
         let inputs: Vec<String> = steps.iter().map(step_input).collect();
-        let step_vecs = {
-            let mut m = model().lock().ok()?;
-            m.embed(inputs, None).ok()?
-        };
+        let step_vecs = model.embed(inputs, None).context("embedding steps")?;
 
         let mut scored: Vec<(usize, f32)> = step_vecs
             .into_iter()
@@ -145,14 +137,12 @@ mod real {
         // Threshold: cosine below 0.25 is noise for MiniLM-L6 on short
         // strings. Drop them rather than presenting arbitrary ranked junk
         // when nothing actually matches.
-        Some(
-            scored
-                .into_iter()
-                .filter(|(_, s)| *s >= 0.25)
-                .take(MAX_RESULTS)
-                .map(|(i, _)| i)
-                .collect(),
-        )
+        Ok(scored
+            .into_iter()
+            .filter(|(_, s)| *s >= 0.25)
+            .take(MAX_RESULTS)
+            .map(|(i, _)| i)
+            .collect())
     }
 }
 
@@ -170,7 +160,7 @@ mod tests {
     fn rank_returns_none_without_feature() {
         use crate::timeline::user_text_step;
         let steps = vec![user_text_step("hello"), user_text_step("world")];
-        assert!(rank("hello", &steps).is_none());
+        assert!(rank("hello", &steps).unwrap().is_none());
     }
 
     #[cfg(not(feature = "embedding-search"))]
@@ -179,7 +169,7 @@ mod tests {
         // Even with empty inputs the feature-off stub returns None —
         // there's no "fast path" that leaks differences in behavior
         // between empty vs non-empty inputs.
-        assert!(rank("", &[]).is_none());
-        assert!(rank("q", &[]).is_none());
+        assert!(rank("", &[]).unwrap().is_none());
+        assert!(rank("q", &[]).unwrap().is_none());
     }
 }

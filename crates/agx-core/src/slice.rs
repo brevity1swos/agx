@@ -13,8 +13,7 @@
 //!
 //! Range grammar: `start..end` (exclusive end, mirrors Rust's
 //! `Range<usize>`). Open-ended forms: `..500`, `100..`, or just `..`
-//! (no-op). 1-based step numbers internally convert to 0-based so
-//! `--range 1..11` = the first 10 steps regardless of format.
+//! (no-op). Indices are 0-based: `--range 0..10` = the first 10 steps.
 //!
 //! Time semantics: `--after 2h` / `--before 10m` are relative to the
 //! *session's first step*, not to wall-clock now. This is unambiguous
@@ -119,9 +118,8 @@ fn commit_component(num: &str, unit: &str) -> Result<u64> {
 }
 
 /// Parse `start..end`, `..end`, `start..`, or `..` into a [`StepRange`].
-/// End is always exclusive — `1..11` means the first ten steps. The CLI
-/// surface accepts 1-based numbers; the conversion to 0-based indices
-/// happens at the slice site.
+/// Indices are 0-based and the end is exclusive — `0..10` means the first
+/// ten steps.
 pub fn parse_step_range(raw: &str) -> Result<StepRange> {
     let s = raw.trim();
     let Some((left, right)) = s.split_once("..") else {
