@@ -25,7 +25,8 @@
 //! Writes go through a temp-file + rename so a partial write never
 //! corrupts an existing notes file. Reads are fault-tolerant: a missing
 //! file or a malformed parse yields an empty `Annotations` so the TUI
-//! always has something to render against.
+//! always has something to render against. Saving over a malformed file
+//! first moves it aside to `*.json.bak`.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -184,11 +185,9 @@ impl Annotations {
             Ok(p) => p,
             Err(_) => return Self::new(session_path),
         };
-        let Ok(contents) = fs::read_to_string(&file) else {
-            return Self::new(session_path);
-        };
-        match serde_json::from_str::<Annotations>(&contents) {
-            Ok(mut a) => {
+        match read_file(&file) {
+            Ok(None) => Self::new(session_path),
+            Ok(Some(mut a)) => {
                 // Canonicalize the recorded path if it was a no-op
                 // before (e.g. first save happened before canonicalize
                 // succeeded).
@@ -199,13 +198,43 @@ impl Annotations {
             }
             Err(e) => {
                 eprintln!(
-                    "agx: ignoring malformed annotations file {}: {}",
-                    file.display(),
-                    e
+                    "agx: ignoring unreadable annotations file {}: {e}",
+                    file.display()
                 );
                 Self::new(session_path)
             }
         }
+    }
+
+    /// Persist this set's note for one step, keeping every other note as it
+    /// is on disk: another agx instance may have saved since we loaded.
+    /// Picks up those other notes in `self` too. A malformed file is moved
+    /// aside, not overwritten; one that can't be read is an error.
+    pub fn save_note(&mut self, session_path: &Path, step_idx: usize) -> Result<PathBuf> {
+        let dest = annotations_file_for(session_path)?;
+        match read_file(&dest) {
+            Ok(Some(mut on_disk)) => {
+                let key = step_idx.to_string();
+                match self.notes.remove(&key) {
+                    Some(note) => on_disk.notes.insert(key, note),
+                    None => on_disk.notes.remove(&key),
+                };
+                self.notes = on_disk.notes;
+            }
+            Ok(None) => {}
+            Err(ReadError::Malformed(_)) => {
+                let mut backup = dest.with_extension("json.bak");
+                if backup.exists() {
+                    backup = dest.with_extension(format!("json.{}.bak", now_ms()));
+                }
+                fs::rename(&dest, &backup)
+                    .with_context(|| format!("backing up malformed {}", dest.display()))?;
+            }
+            Err(ReadError::Io(e)) => {
+                return Err(e).with_context(|| format!("reading {}", dest.display()));
+            }
+        }
+        self.save_for(session_path)
     }
 
     /// Write to disk atomically: serialize to a sibling `*.<pid>.tmp`, then
@@ -231,6 +260,32 @@ impl Annotations {
             .with_context(|| format!("renaming {} → {}", tmp.display(), dest.display()))?;
         Ok(dest)
     }
+}
+
+enum ReadError {
+    Io(std::io::Error),
+    Malformed(serde_json::Error),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => e.fmt(f),
+            Self::Malformed(e) => e.fmt(f),
+        }
+    }
+}
+
+/// Read a notes file; `None` when it doesn't exist.
+fn read_file(file: &Path) -> std::result::Result<Option<Annotations>, ReadError> {
+    let contents = match fs::read(file) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(ReadError::Io(e)),
+    };
+    serde_json::from_slice(&contents)
+        .map(Some)
+        .map_err(ReadError::Malformed)
 }
 
 /// Resolve the annotations file path for a given session.
@@ -463,5 +518,41 @@ mod tests {
         let h2 = fnv1a_64(b"/tmp/foo.jsonl");
         assert_eq!(h1, h2);
         assert_ne!(h1, fnv1a_64(b"/tmp/bar.jsonl"));
+    }
+
+    #[test]
+    fn save_note_keeps_notes_saved_by_another_instance() {
+        let (_tmp, _guard) = test_home();
+        let path = Path::new("/tmp/agx-two-instances.jsonl");
+        let mut a = Annotations::load_for(path);
+        let mut b = Annotations::load_for(path);
+        a.set(0, "from a");
+        a.save_note(path, 0).unwrap();
+        b.set(1, "from b");
+        b.save_note(path, 1).unwrap();
+        assert!(b.has(0));
+        let disk = Annotations::load_for(path);
+        assert!(disk.has(0) && disk.has(1));
+        // Clearing a note removes it from disk.
+        b.set(0, "");
+        b.save_note(path, 0).unwrap();
+        assert!(!Annotations::load_for(path).has(0));
+    }
+
+    #[test]
+    fn save_note_backs_up_a_malformed_file() {
+        let (_tmp, _guard) = test_home();
+        let path = Path::new("/tmp/agx-malformed.jsonl");
+        let file = annotations_file_for(path).unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "{broken").unwrap();
+        let mut a = Annotations::load_for(path);
+        a.set(0, "new");
+        a.save_note(path, 0).unwrap();
+        assert!(Annotations::load_for(path).has(0));
+        assert_eq!(
+            fs::read_to_string(file.with_extension("json.bak")).unwrap(),
+            "{broken"
+        );
     }
 }
