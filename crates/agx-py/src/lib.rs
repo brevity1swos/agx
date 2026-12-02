@@ -26,11 +26,9 @@
 //! for step in steps:
 //!     print(step["kind"], step["label"])
 //!
-//! # Corpus scan — one (path, steps) per session, matches the Rust
-//! # `load_parallel` shape but as a plain list of tuples for
-//! # predictability in downstream dataframes.
-//! for path, steps in agx.load_corpus("sessions/"):
-//!     print(f"{path}: {len(steps)} steps")
+//! # Corpus scan — one summary dict per session (no steps).
+//! for session in agx.load_corpus("sessions/"):
+//!     print(session)
 //!
 //! # PII scan — mirrors `agx --scan-pii` over a raw string.
 //! matches = agx.scan_pii("my api key is sk-abc123…")

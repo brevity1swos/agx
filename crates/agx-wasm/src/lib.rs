@@ -16,15 +16,11 @@
 //! # JS surface
 //!
 //! ```js
-//! import init, { load, scan_pii } from "agx-wasm";
+//! import init, { scan_pii } from "agx-wasm";
 //! await init();
 //!
-//! const bytes = new TextEncoder().encode(sessionText);
-//! const steps = load("session.jsonl", bytes);
-//! for (const step of steps) {
-//!   console.log(step.kind, step.label);
-//! }
-//!
+//! // `load(name, bytes)` exists but throws on wasm32 for now: the parsers
+//! // still read from the filesystem.
 //! const matches = scan_pii("api key is sk-abc...");
 //! for (const m of matches) {
 //!   console.log(m.category, m.snippet);

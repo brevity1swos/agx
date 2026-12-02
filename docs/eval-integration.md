@@ -140,20 +140,23 @@ Before publishing a session (or corpus) as a dataset:
    SSH private-key PEM headers, emails, IPv4 addresses. Per-session;
    wrap with `xargs` for corpus-wide.
 
-2. **Redact every match.**
+2. **Redact every match.** The scan lists each distinct value on its own
+   four-space-indented line, followed by its steps.
    ```bash
    agx --scan-pii session.jsonl \
-       | awk '/eg:/ {for (i=NF; i>=1; i--) if ($i ~ /^[A-Za-z0-9_.@:-]+$/) {print $i; break}}' \
-       | sort -u > /tmp/needles.txt
-   # Review /tmp/needles.txt, then build the --redact invocation:
-   REDACT_ARGS=$(awk '{printf "--redact %s ", $0}' /tmp/needles.txt)
-   agx --export json $REDACT_ARGS session.jsonl > session.redacted.json
+       | sed -n 's/^    \(.*\)  \[step [^]]*\]$/\1/p' | sort -u > needles.txt
+   # Review needles.txt, then build the --redact invocation (bash / zsh):
+   args=(); while IFS= read -r n; do args+=(--redact "$n"); done < needles.txt
+   agx --export json "${args[@]}" session.jsonl > session.redacted.json
+   agx --export trajectory-openai "${args[@]}" session.jsonl > session.redacted.jsonl
    ```
 
 3. **Re-scan to confirm.**
    ```bash
-   agx --scan-pii session.redacted.json   # should print "no matches"
+   agx --scan-pii session.redacted.jsonl   # should print "no matches"
    ```
+   Scan the trajectory export: agx reads it back as a conversation, while
+   the `--export json` schema is output-only.
    (If `--scan-pii` finds new matches, your `--redact` list missed
    something. Iterate.)
 
