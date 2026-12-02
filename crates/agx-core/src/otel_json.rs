@@ -66,6 +66,12 @@ struct Span {
         deserialize_with = "nanos_from_string_or_number"
     )]
     start_time_unix_nano: Option<u64>,
+    #[serde(
+        default,
+        rename = "endTimeUnixNano",
+        deserialize_with = "nanos_from_string_or_number"
+    )]
+    end_time_unix_nano: Option<u64>,
     #[serde(default, deserialize_with = "null_as_default")]
     attributes: Vec<KeyValue>,
 }
@@ -92,7 +98,7 @@ struct KeyValue {
 }
 
 pub fn load(path: &Path) -> Result<Vec<Step>> {
-    let content = std::fs::read_to_string(path)
+    let content = crate::timeline::read_lossy(path)
         .with_context(|| format!("reading OTel JSON file: {}", path.display()))?;
     let envelope: Envelope = serde_json::from_str(&content)
         .with_context(|| format!("parsing OTel JSON: {}", path.display()))?;
@@ -100,35 +106,77 @@ pub fn load(path: &Path) -> Result<Vec<Step>> {
     // Flatten every span into a single chronologically-ordered list. We
     // sort by startTimeUnixNano so multiple ResourceSpans / ScopeSpans in
     // one file merge cleanly.
-    let mut all_spans: Vec<(&Span, u64)> = Vec::new();
-    for rs in &envelope.resource_spans {
-        for ss in &rs.scope_spans {
-            for span in &ss.spans {
-                let ts_ns = span.start_time_unix_nano.unwrap_or(0);
-                all_spans.push((span, ts_ns));
-            }
-        }
+    let spans = envelope
+        .resource_spans
+        .iter()
+        .flat_map(|rs| &rs.scope_spans)
+        .flat_map(|ss| &ss.spans)
+        .map(|span| SpanData {
+            attrs: index_attributes(&span.attributes),
+            start_ns: span.start_time_unix_nano,
+            end_ns: span.end_time_unix_nano,
+        })
+        .collect();
+    Ok(build_steps(spans))
+}
+
+/// One span reduced to what the timeline needs. Shared by the JSON and
+/// binary OTLP decoders. Zero timestamps mean "unset" in OTLP.
+pub(crate) struct SpanData {
+    pub attrs: HashMap<String, serde_json::Value>,
+    pub start_ns: Option<u64>,
+    pub end_ns: Option<u64>,
+}
+
+/// Usage from a span that emitted no step of its own.
+type PendingUsage = (Option<String>, Usage);
+
+/// Sort spans by start time and convert them to one timeline.
+pub(crate) fn build_steps(mut spans: Vec<SpanData>) -> Vec<Step> {
+    let op = |span: &SpanData| get_str(&span.attrs, "gen_ai.operation.name").map(str::to_string);
+    // Agent-level spans repeat the usage and messages of the LLM spans
+    // inside them. Skip them when those are present; a trace that only has
+    // agent-level spans still renders.
+    let has_llm_spans = spans
+        .iter()
+        .any(|s| op(s).is_some_and(|o| !is_aggregate_op(&o) && o != "execute_tool"));
+    if has_llm_spans {
+        spans.retain(|s| !op(s).is_some_and(|o| is_aggregate_op(&o)));
     }
-    all_spans.sort_by_key(|(_, ts)| *ts);
+    spans.sort_by_key(|s| s.start_ns.unwrap_or(0));
 
     let mut steps: Vec<Step> = Vec::new();
-    for (span, ts_ns) in all_spans {
-        let attrs = index_attributes(&span.attributes);
-        append_span(&attrs, ts_ns, &mut steps);
+    let mut pending: Vec<PendingUsage> = Vec::new();
+    for span in &spans {
+        append_span(span, &mut steps, &mut pending);
+    }
+    // Usage nothing followed: anchor it on the last steps without any.
+    for (model, usage) in pending.into_iter().rev() {
+        if let Some(idx) = steps.iter().rposition(has_no_usage) {
+            attach_usage_to_first(&mut steps, idx, model.as_deref(), &usage);
+        }
     }
     compute_durations(&mut steps);
-    Ok(steps)
+    steps
+}
+
+fn is_aggregate_op(op: &str) -> bool {
+    matches!(op, "invoke_agent" | "create_agent" | "invoke_workflow")
+}
+
+fn has_no_usage(step: &Step) -> bool {
+    step.tokens_in.is_none() && step.tokens_out.is_none() && step.model.is_none()
 }
 
 /// Convert OTel's AnyValue shape to a plain `serde_json::Value` keyed by
 /// attribute name. Numeric values in OTLP JSON come as strings under
 /// `intValue` (JSON's int64 gap); normalize them to JSON numbers where
 /// possible so downstream code can just ask `as_u64()` / `as_str()`.
-fn index_attributes(attrs: &[KeyValue]) -> HashMap<&str, serde_json::Value> {
-    let mut out: HashMap<&str, serde_json::Value> = HashMap::new();
+fn index_attributes(attrs: &[KeyValue]) -> HashMap<String, serde_json::Value> {
+    let mut out: HashMap<String, serde_json::Value> = HashMap::new();
     for kv in attrs {
         if let Some(v) = unwrap_any_value(&kv.value) {
-            out.insert(kv.key.as_str(), v);
+            out.insert(kv.key.clone(), v);
         }
     }
     out
@@ -160,46 +208,63 @@ fn unwrap_any_value(v: &serde_json::Value) -> Option<serde_json::Value> {
     None
 }
 
-pub(crate) fn append_span(
-    attrs: &HashMap<&str, serde_json::Value>,
-    ts_ns: u64,
-    steps: &mut Vec<Step>,
-) {
+fn append_span(span: &SpanData, steps: &mut Vec<Step>, pending: &mut Vec<PendingUsage>) {
+    let attrs = &span.attrs;
     let Some(op) = get_str(attrs, "gen_ai.operation.name") else {
         // No GenAI marker — skip (generic HTTP/DB spans don't belong on an
         // agent timeline).
         return;
     };
     let first_idx = steps.len();
-    let ts_ms = ts_ns / 1_000_000;
+    let to_ms = |ns: Option<u64>| ns.filter(|&n| n > 0).map(|n| n / 1_000_000);
+    let start = to_ms(span.start_ns);
+    let end = to_ms(span.end_ns).or(start);
 
     match op {
-        "execute_tool" => append_tool_span(attrs, ts_ms, steps),
+        "execute_tool" => append_tool_span(attrs, start, end, steps),
         // chat / text_completion / generate_content all share the flat
         // prompt/completion attribute layout.
-        _ => append_llm_span(attrs, ts_ms, steps),
+        _ => append_llm_span(attrs, start, end, steps),
     }
 
     // Attach model + usage to the first step emitted from this span. Same
     // convention as the other parsers — avoids double-counting in corpus
-    // sums when one span produces multiple steps.
+    // sums when one span produces multiple steps. A chat span whose
+    // completion is only tool calls emits nothing itself; its usage waits
+    // for the next span's steps (normally the tool_use it asked for).
+    let usage = Usage {
+        tokens_in: get_u64(attrs, "gen_ai.usage.input_tokens")
+            .or_else(|| get_u64(attrs, "gen_ai.usage.prompt_tokens")),
+        tokens_out: get_u64(attrs, "gen_ai.usage.output_tokens")
+            .or_else(|| get_u64(attrs, "gen_ai.usage.completion_tokens")),
+        cache_read: get_u64(attrs, "gen_ai.usage.cache_read_tokens"),
+        cache_create: get_u64(attrs, "gen_ai.usage.cache_creation_tokens"),
+        cache_create_1h: None,
+    };
+    let model =
+        get_str(attrs, "gen_ai.request.model").or_else(|| get_str(attrs, "gen_ai.response.model"));
     if steps.len() > first_idx {
-        let usage = Usage {
-            tokens_in: get_u64(attrs, "gen_ai.usage.input_tokens")
-                .or_else(|| get_u64(attrs, "gen_ai.usage.prompt_tokens")),
-            tokens_out: get_u64(attrs, "gen_ai.usage.output_tokens")
-                .or_else(|| get_u64(attrs, "gen_ai.usage.completion_tokens")),
-            cache_read: get_u64(attrs, "gen_ai.usage.cache_read_tokens"),
-            cache_create: get_u64(attrs, "gen_ai.usage.cache_creation_tokens"),
-            cache_create_1h: None,
-        };
-        let model = get_str(attrs, "gen_ai.request.model")
-            .or_else(|| get_str(attrs, "gen_ai.response.model"));
         attach_usage_to_first(steps, first_idx, model, &usage);
+    } else if !usage.is_empty() {
+        pending.push((model.map(str::to_string), usage));
     }
+    let mut attached = 0;
+    for (model, usage) in pending.iter() {
+        let Some(idx) = (first_idx..steps.len()).find(|&i| has_no_usage(&steps[i])) else {
+            break;
+        };
+        attach_usage_to_first(steps, idx, model.as_deref(), usage);
+        attached += 1;
+    }
+    pending.drain(..attached);
 }
 
-fn append_llm_span(attrs: &HashMap<&str, serde_json::Value>, ts_ms: u64, steps: &mut Vec<Step>) {
+fn append_llm_span(
+    attrs: &HashMap<String, serde_json::Value>,
+    start: Option<u64>,
+    end: Option<u64>,
+    steps: &mut Vec<Step>,
+) {
     // Walk gen_ai.prompt.{N}.* in numeric order, then completion.{N}.*
     // Skip system prompts on the timeline — agx mirrors the other parsers'
     // behavior (system messages are configuration, not turns).
@@ -237,7 +302,7 @@ fn append_llm_span(attrs: &HashMap<&str, serde_json::Value>, ts_ms: u64, steps: 
         } else {
             assistant_text_step(text)
         };
-        s.timestamp_ms = Some(ts_ms);
+        s.timestamp_ms = start;
         steps.push(s);
     }
     for (role, content) in indexed_messages(attrs, "gen_ai.completion") {
@@ -247,18 +312,23 @@ fn append_llm_span(attrs: &HashMap<&str, serde_json::Value>, ts_ms: u64, steps: 
         }
         if role == "assistant" || role == "model" {
             let mut s = assistant_text_step(text);
-            s.timestamp_ms = Some(ts_ms);
+            s.timestamp_ms = end;
             steps.push(s);
         }
     }
 }
 
-fn append_tool_span(attrs: &HashMap<&str, serde_json::Value>, ts_ms: u64, steps: &mut Vec<Step>) {
+fn append_tool_span(
+    attrs: &HashMap<String, serde_json::Value>,
+    start: Option<u64>,
+    end: Option<u64>,
+    steps: &mut Vec<Step>,
+) {
     let name = get_str(attrs, "gen_ai.tool.name").unwrap_or("(unknown)");
     let id = get_str(attrs, "gen_ai.tool.call.id").unwrap_or("");
     let input = get_str(attrs, "gen_ai.tool.call.arguments").unwrap_or("");
     let mut use_step = tool_use_step(id, name, input);
-    use_step.timestamp_ms = Some(ts_ms);
+    use_step.timestamp_ms = start;
     steps.push(use_step);
 
     // When the instrumentation flattens the tool result into the same span
@@ -267,7 +337,7 @@ fn append_tool_span(attrs: &HashMap<&str, serde_json::Value>, ts_ms: u64, steps:
     // path becomes relevant when we add event parsing (TODO).
     if let Some(result) = get_str(attrs, "gen_ai.tool.call.result") {
         let mut res_step = tool_result_step(id, result, Some(name), Some(input));
-        res_step.timestamp_ms = Some(ts_ms);
+        res_step.timestamp_ms = end;
         steps.push(res_step);
     }
 }
@@ -277,14 +347,14 @@ fn append_tool_span(attrs: &HashMap<&str, serde_json::Value>, ts_ms: u64, steps:
 /// skipped. Supports arbitrary indices — most instrumentation emits 0 / 1
 /// but some flatten whole conversations into a single span.
 fn indexed_messages(
-    attrs: &HashMap<&str, serde_json::Value>,
+    attrs: &HashMap<String, serde_json::Value>,
     prefix: &str,
 ) -> Vec<(String, String)> {
     // Build (index → (role, content)) then sort by index.
     let mut by_index: HashMap<u32, (Option<String>, Option<String>)> = HashMap::new();
     let role_suffix = ".role";
     let content_suffix = ".content";
-    for (&key, val) in attrs {
+    for (key, val) in attrs {
         let Some(rest) = key.strip_prefix(prefix) else {
             continue;
         };
@@ -321,11 +391,11 @@ fn indexed_messages(
     indexed.into_iter().map(|(_, r, c)| (r, c)).collect()
 }
 
-fn get_str<'a>(attrs: &'a HashMap<&str, serde_json::Value>, key: &str) -> Option<&'a str> {
+fn get_str<'a>(attrs: &'a HashMap<String, serde_json::Value>, key: &str) -> Option<&'a str> {
     attrs.get(key).and_then(|v| v.as_str())
 }
 
-fn get_u64(attrs: &HashMap<&str, serde_json::Value>, key: &str) -> Option<u64> {
+fn get_u64(attrs: &HashMap<String, serde_json::Value>, key: &str) -> Option<u64> {
     attrs.get(key).and_then(|v| v.as_u64())
 }
 
@@ -635,5 +705,82 @@ mod tests {
         // Model/tokens on the first span's first step (user)
         assert_eq!(steps[0].model.as_deref(), Some("gpt-5"));
         assert_eq!(steps[0].tokens_in, Some(120));
+    }
+
+    fn span(start: u64, attrs: &[(&str, serde_json::Value)]) -> SpanData {
+        SpanData {
+            attrs: attrs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect(),
+            start_ns: Some(start * 1_000_000_000),
+            end_ns: Some((start + 2) * 1_000_000_000),
+        }
+    }
+
+    fn chat(start: u64, completion: &str) -> SpanData {
+        let mut attrs = vec![
+            ("gen_ai.operation.name", "chat".into()),
+            ("gen_ai.usage.input_tokens", 100.into()),
+            ("gen_ai.usage.output_tokens", 10.into()),
+            ("gen_ai.prompt.0.role", "user".into()),
+            ("gen_ai.prompt.0.content", "q".into()),
+        ];
+        if !completion.is_empty() {
+            attrs.push(("gen_ai.completion.0.role", "assistant".into()));
+            attrs.push(("gen_ai.completion.0.content", completion.into()));
+        }
+        span(start, &attrs)
+    }
+
+    fn tool(start: u64) -> SpanData {
+        span(
+            start,
+            &[
+                ("gen_ai.operation.name", "execute_tool".into()),
+                ("gen_ai.tool.name", "t".into()),
+                ("gen_ai.tool.call.result", "r".into()),
+            ],
+        )
+    }
+
+    fn total_in(steps: &[Step]) -> u64 {
+        crate::timeline::compute_session_totals(steps).tokens_in
+    }
+
+    #[test]
+    fn tool_call_only_chat_spans_keep_their_usage() {
+        let steps = build_steps(vec![chat(1, ""), chat(4, ""), tool(7), chat(10, "done")]);
+        assert_eq!(total_in(&steps), 300);
+        // Nothing follows the last span.
+        assert_eq!(total_in(&build_steps(vec![chat(1, "a"), chat(4, "")])), 200);
+    }
+
+    #[test]
+    fn agent_spans_do_not_repeat_the_llm_spans_inside_them() {
+        let mut agent = chat(0, "done");
+        agent
+            .attrs
+            .insert("gen_ai.operation.name".into(), "invoke_agent".into());
+        let steps = build_steps(vec![chat(1, "done")]);
+        let agent_only_attrs = agent.attrs.clone();
+        let with_agent = build_steps(vec![agent, chat(1, "done")]);
+        assert_eq!(with_agent.len(), steps.len());
+        assert_eq!(total_in(&with_agent), 100);
+        // Without LLM spans the agent span is all there is.
+        let alone = SpanData {
+            attrs: agent_only_attrs,
+            start_ns: None,
+            end_ns: None,
+        };
+        let steps = build_steps(vec![alone]);
+        assert_eq!(total_in(&steps), 100);
+        assert_eq!(steps[0].timestamp_ms, None);
+    }
+
+    #[test]
+    fn tool_results_are_stamped_with_the_span_end() {
+        let steps = build_steps(vec![tool(7)]);
+        assert_eq!(steps[1].duration_ms, Some(2_000));
     }
 }

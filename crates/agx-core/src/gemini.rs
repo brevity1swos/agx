@@ -85,7 +85,7 @@ struct ToolCall {
 }
 
 pub fn load(path: &Path) -> Result<Vec<Step>> {
-    let content = std::fs::read_to_string(path)
+    let content = crate::timeline::read_lossy(path)
         .with_context(|| format!("reading gemini session file: {}", path.display()))?;
     let session: Session = serde_json::from_str(&content)
         .with_context(|| format!("parsing gemini session file: {}", path.display()))?;

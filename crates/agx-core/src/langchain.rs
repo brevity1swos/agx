@@ -56,6 +56,11 @@ struct Run {
     #[serde(default)]
     start_time: Option<String>,
     #[serde(default)]
+    end_time: Option<String>,
+    /// Set when the run raised; `outputs` is then usually null.
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
     inputs: serde_json::Value,
     #[serde(default)]
     outputs: serde_json::Value,
@@ -65,8 +70,14 @@ struct Run {
     child_runs: Vec<Run>,
 }
 
+impl Run {
+    fn end_ms(&self) -> Option<u64> {
+        self.end_time.as_deref().and_then(parse_iso_ms)
+    }
+}
+
 pub fn load(path: &Path) -> Result<Vec<Step>> {
-    let content = std::fs::read_to_string(path)
+    let content = crate::timeline::read_lossy(path)
         .with_context(|| format!("reading LangChain export: {}", path.display()))?;
     let root: Run = serde_json::from_str(&content)
         .with_context(|| format!("parsing LangChain export as Run tree: {}", path.display()))?;
@@ -95,7 +106,10 @@ pub fn load(path: &Path) -> Result<Vec<Step>> {
     for run in flat {
         let ts = run.start_time.as_deref().and_then(parse_iso_ms);
         match run.run_type.as_str() {
-            "chat_model" | "llm" => append_chat_model_steps(run, ts, &mut steps, &mut pending),
+            // Model output exists once the run ends, not when it starts.
+            "chat_model" | "llm" => {
+                append_chat_model_steps(run, run.end_ms().or(ts), &mut steps, &mut pending);
+            }
             "tool" => append_tool_steps(run, ts, &mut steps, &mut pending),
             _ => {} // chain / retriever / parser / other — skip
         }
@@ -123,21 +137,35 @@ fn extract_user_input(run: &Run) -> Option<String> {
     // `inputs.messages` shape: `[[{type: "human", data: {content: "..."}}, ...]]`
     // (outer list = batches, inner list = messages). Pull first human
     // message from the first batch.
-    let batches = run.inputs.get("messages")?.as_array()?;
-    for batch in batches {
-        let msgs = batch.as_array()?;
-        for m in msgs {
-            if m.get("type").and_then(|v| v.as_str()) == Some("human")
-                && let Some(content) = m
-                    .get("data")
-                    .and_then(|d| d.get("content"))
-                    .and_then(|v| v.as_str())
-            {
-                return Some(content.to_string());
-            }
-        }
-    }
-    None
+    // Some exports use a flat list of messages instead of batches.
+    let entries = run.inputs.get("messages")?.as_array()?;
+    entries
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .as_array()
+                .map_or(std::slice::from_ref(entry), Vec::as_slice)
+        })
+        .find_map(|m| {
+            let body = message_body(m);
+            let is_human = [m.get("type"), body.get("type"), m.get("role")]
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .any(|t| t == "human" || t == "user");
+            let content = body.get("content").and_then(|v| v.as_str())?;
+            is_human.then(|| content.to_string())
+        })
+}
+
+/// The object holding a serialized message's `content` / `tool_calls`:
+/// `data` in `messages_to_dict` output, `kwargs` in LangChain's native
+/// constructor serialization, or the message itself when flat.
+fn message_body(message: &serde_json::Value) -> &serde_json::Value {
+    message
+        .get("data")
+        .or_else(|| message.get("kwargs"))
+        .unwrap_or(message)
 }
 
 /// A `tool_use` emitted from a chat_model's `tool_calls[]` that no `tool`
@@ -167,12 +195,19 @@ fn append_chat_model_steps(
     else {
         return;
     };
-    let msg_data = generation.get("message").and_then(|m| m.get("data"));
+    let msg_data = generation.get("message").map(message_body);
 
     if let Some(text) = msg_data
         .and_then(|d| d.get("content"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
+        // `llm` (completion) runs carry plain text and no message.
+        .or_else(|| {
+            generation
+                .get("text")
+                .and_then(|v| v.as_str())
+                .filter(|s| msg_data.is_none() && !s.trim().is_empty())
+        })
     {
         let mut s = assistant_text_step(text);
         s.timestamp_ms = ts;
@@ -205,7 +240,7 @@ fn append_chat_model_steps(
     // Attach model + usage to the first step emitted from this run, matching
     // every other parser's anchor convention.
     if steps.len() > first_idx {
-        let usage = extract_usage(&run.outputs);
+        let usage = extract_usage(&run.outputs, msg_data);
         let model = extract_model(&run.outputs, &run.extra);
         attach_usage_to_first(steps, first_idx, model.as_deref(), &usage);
     }
@@ -224,7 +259,8 @@ fn append_tool_steps(
         run.name.as_str()
     };
     let input_pretty = extract_tool_input(&run.inputs);
-    let result = extract_tool_output(&run.outputs);
+    let error = run.error.as_deref().filter(|e| !e.trim().is_empty());
+    let result = error.map_or_else(|| extract_tool_output(&run.outputs), str::to_string);
 
     // LangChain convention: a `tool` run is the *execution* of a tool_call
     // a prior chat_model already emitted as a `tool_use` (from its
@@ -250,7 +286,8 @@ fn append_tool_steps(
     }
 
     let mut res_step = tool_result_step(call_id, &result, Some(name), Some(&input_pretty));
-    res_step.timestamp_ms = ts;
+    res_step.timestamp_ms = run.end_ms().or(ts);
+    res_step.is_error = error.is_some().then_some(true);
     steps.push(res_step);
 }
 
@@ -300,7 +337,7 @@ fn extract_tool_output(outputs: &serde_json::Value) -> String {
     pretty_json(outputs)
 }
 
-fn extract_usage(outputs: &serde_json::Value) -> Usage {
+fn extract_usage(outputs: &serde_json::Value, message: Option<&serde_json::Value>) -> Usage {
     let usage = outputs.get("llm_output").and_then(|v| v.get("token_usage"));
     let get = |obj: Option<&serde_json::Value>, keys: &[&str]| -> Option<u64> {
         let obj = obj?;
@@ -311,10 +348,33 @@ fn extract_usage(outputs: &serde_json::Value) -> Usage {
         }
         None
     };
+    let Some(usage) = usage else {
+        // `usage_metadata.input_tokens` is the full prompt, cache included.
+        let meta = message.and_then(|m| m.get("usage_metadata"));
+        let details = meta.and_then(|m| m.get("input_token_details"));
+        let created = get(details, &["cache_creation"]);
+        let mut usage = Usage::from_cache_inclusive(
+            get(meta, &["input_tokens"]),
+            get(details, &["cache_read"]),
+            get(meta, &["output_tokens"]),
+        );
+        usage.tokens_in = usage
+            .tokens_in
+            .map(|n| n.saturating_sub(created.unwrap_or(0)));
+        usage.cache_create = created;
+        return usage;
+    };
+    let output = get(Some(usage), &["completion_tokens", "output_tokens"]);
+    let cached = get(Some(usage), &["prompt_cache_read", "cache_read_tokens"])
+        .or_else(|| get(usage.get("prompt_tokens_details"), &["cached_tokens"]));
+    // OpenAI's `prompt_tokens` includes the cached share.
+    if let Some(prompt) = get(Some(usage), &["prompt_tokens"]) {
+        return Usage::from_cache_inclusive(Some(prompt), cached, output);
+    }
     Usage {
-        tokens_in: get(usage, &["prompt_tokens", "input_tokens"]),
-        tokens_out: get(usage, &["completion_tokens", "output_tokens"]),
-        cache_read: get(usage, &["prompt_cache_read", "cache_read_tokens"]),
+        tokens_in: get(Some(usage), &["input_tokens"]),
+        tokens_out: output,
+        cache_read: cached,
         cache_create: None,
         cache_create_1h: None,
     }
@@ -656,5 +716,46 @@ mod tests {
         let f = write_file(json);
         let steps = load(f.path()).unwrap();
         assert_eq!(steps.len(), 3);
+    }
+
+    fn steps_of(json: &serde_json::Value) -> Vec<Step> {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(f.path(), json.to_string()).unwrap();
+        load(f.path()).unwrap()
+    }
+
+    #[test]
+    fn native_kwargs_messages_and_flat_inputs_render() {
+        let steps = steps_of(&serde_json::json!({
+            "id": "r", "run_type": "chain",
+            "inputs": {"messages": [{"type": "human", "content": "hi"}]},
+            "outputs": {},
+            "child_runs": [
+                {"id": "c", "run_type": "chat_model", "inputs": {}, "outputs": {"generations": [[
+                    {"text": "yo", "message": {"lc": 1, "type": "constructor", "kwargs": {
+                        "content": "yo",
+                        "usage_metadata": {"input_tokens": 100, "output_tokens": 5,
+                            "input_token_details": {"cache_read": 60, "cache_creation": 10}}}}}]]}},
+                {"id": "l", "run_type": "llm", "inputs": {}, "outputs": {"generations": [[{"text": "plain"}]]}}
+            ]
+        }));
+        let text: Vec<&str> = steps.iter().map(|s| s.detail.as_str()).collect();
+        assert_eq!(text, ["hi", "yo", "plain"]);
+        assert_eq!(steps[1].tokens_in, Some(30));
+        assert_eq!(steps[1].cache_read, Some(60));
+        assert_eq!(steps[1].cache_create, Some(10));
+    }
+
+    #[test]
+    fn failed_tool_run_is_an_error_at_its_end_time() {
+        let steps = steps_of(&serde_json::json!({
+            "id": "r", "run_type": "chain", "inputs": {}, "outputs": null,
+            "child_runs": [{"id": "t", "name": "t", "run_type": "tool", "inputs": {}, "outputs": null,
+                "error": "ToolException('boom')",
+                "start_time": "2026-01-01T00:00:10", "end_time": "2026-01-01T00:00:40"}]
+        }));
+        assert!(steps[1].detail.contains("boom"));
+        assert!(crate::timeline::is_error_result(&steps[1]));
+        assert_eq!(steps[1].duration_ms, Some(30_000));
     }
 }

@@ -85,12 +85,14 @@ where
 }
 
 pub fn load(path: &Path) -> Result<Vec<Step>> {
-    let content = std::fs::read_to_string(path)
+    let content = crate::timeline::read_lossy(path)
         .with_context(|| format!("reading conversation file: {}", path.display()))?;
     let conv: Conversation = serde_json::from_str(&content)
         .with_context(|| format!("parsing conversation file: {}", path.display()))?;
 
-    let tool_meta = collect_tool_meta(&conv.messages);
+    // Filled while walking, so a result pairs with the latest call before
+    // it: some backends reuse ids ("", "call_0") every turn.
+    let mut tool_meta: HashMap<&str, ToolMeta> = HashMap::new();
     let mut steps = Vec::new();
     for msg in &conv.messages {
         match msg.role.as_str() {
@@ -109,6 +111,13 @@ pub fn load(path: &Path) -> Result<Vec<Step>> {
                 for tc in &msg.tool_calls {
                     let input_pretty = prettify_arguments(&tc.function.arguments);
                     steps.push(tool_use_step(&tc.id, &tc.function.name, &input_pretty));
+                    tool_meta.insert(
+                        tc.id.as_str(),
+                        ToolMeta {
+                            name: tc.function.name.clone(),
+                            input_pretty,
+                        },
+                    );
                 }
                 if steps.len() > first_idx {
                     let usage = msg
@@ -153,25 +162,6 @@ pub fn load(path: &Path) -> Result<Vec<Step>> {
 struct ToolMeta {
     name: String,
     input_pretty: String,
-}
-
-fn collect_tool_meta(messages: &[Message]) -> HashMap<String, ToolMeta> {
-    let mut map = HashMap::new();
-    for msg in messages {
-        if msg.role != "assistant" {
-            continue;
-        }
-        for tc in &msg.tool_calls {
-            map.insert(
-                tc.id.clone(),
-                ToolMeta {
-                    name: tc.function.name.clone(),
-                    input_pretty: prettify_arguments(&tc.function.arguments),
-                },
-            );
-        }
-    }
-    map
 }
 
 fn extract_text(content: &serde_json::Value) -> String {
@@ -322,5 +312,19 @@ mod tests {
         let steps = load(f.path()).unwrap();
         assert_eq!(steps.len(), 1);
         assert!(steps[0].detail.contains("hello world"));
+    }
+
+    #[test]
+    fn reused_call_ids_pair_with_the_latest_call() {
+        let f = write_file(
+            r#"{"messages":[
+                {"role":"assistant","content":null,"tool_calls":[{"id":"call_0","function":{"name":"read_file","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call_0","content":"R1"},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"call_0","function":{"name":"bash","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call_0","content":"R2"}]}"#,
+        );
+        let steps = load(f.path()).unwrap();
+        assert_eq!(steps[1].tool_name.as_deref(), Some("read_file"));
+        assert_eq!(steps[3].tool_name.as_deref(), Some("bash"));
     }
 }
