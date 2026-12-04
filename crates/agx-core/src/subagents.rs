@@ -320,7 +320,9 @@ fn scan_handbacks(path: &Path) -> Result<HashMap<String, Vec<String>>> {
         if !buf.windows(10).any(|w| w == b"\"handback\"") {
             continue;
         }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+        let Ok(value) =
+            serde_json::from_slice::<serde_json::Value>(crate::timeline::strip_utf8_bom(&buf))
+        else {
             continue;
         };
         // A report reaching an idle spawner is a `user` entry with a
