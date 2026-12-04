@@ -38,6 +38,12 @@ struct AnnotationLine {
     updated_at_ms: u64,
 }
 
+/// Notes pointing past the last step (a notes file from a longer version of
+/// the session) are dropped, so every exported note has a step to sit on.
+fn notes_in_range(annotations: Option<&Annotations>, len: usize) -> Option<Annotations> {
+    annotations.map(|a| a.remapped(&(0..len).collect::<Vec<_>>()))
+}
+
 /// Serialize a session to stable-schema JSON. Pretty-printed for readability;
 /// callers that want compact output can `jq -c`. When `annotations` is
 /// `Some` and non-empty, adds an `annotations` array at the top level;
@@ -47,6 +53,8 @@ pub fn json(
     totals: &SessionTotals,
     annotations: Option<&Annotations>,
 ) -> Result<String> {
+    let visible = notes_in_range(annotations, steps.len());
+    let annotations = visible.as_ref();
     let annotations_field = annotations.filter(|a| !a.is_empty()).map(|a| {
         a.iter()
             .map(|(idx, note)| AnnotationLine {
@@ -76,6 +84,8 @@ pub fn markdown(
     no_cost: bool,
     annotations: Option<&Annotations>,
 ) -> String {
+    let visible = notes_in_range(annotations, steps.len());
+    let annotations = visible.as_ref();
     let mut out = String::with_capacity(8 * 1024);
     out.push_str("# agx session transcript\n\n");
     out.push_str(&totals_header(totals, no_cost));
@@ -167,6 +177,8 @@ pub fn html(
     no_cost: bool,
     annotations: Option<&Annotations>,
 ) -> String {
+    let visible = notes_in_range(annotations, steps.len());
+    let annotations = visible.as_ref();
     let mut out = String::with_capacity(16 * 1024);
     out.push_str(
         "<!DOCTYPE html>\n<html lang=\"en\"><head>\n\
