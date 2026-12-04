@@ -92,6 +92,7 @@ pub struct SessionTree {
 }
 
 /// `<dir>/<stem>.jsonl` → `<dir>/<stem>/subagents`.
+#[must_use]
 pub fn subagents_dir(session: &Path) -> Option<PathBuf> {
     let stem = session.file_stem()?;
     Some(session.with_file_name(stem).join("subagents"))
@@ -183,6 +184,7 @@ pub struct HandbackWatch {
 }
 
 impl HandbackWatch {
+    #[must_use]
     pub fn new(session: &Path) -> Self {
         let mut watch = Self {
             session: session.to_path_buf(),

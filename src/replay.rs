@@ -78,7 +78,7 @@ pub struct ReplayConfig {
 pub enum ReplayIntent {
     /// Flags allow it — show the confirm prompt in the status bar.
     NeedsConfirm { input: String },
-    /// Step isn't replayable (not a shell tool_use, or no known
+    /// Step isn't replayable (not a shell `tool_use`, or no known
     /// backend matches). Renders as a status-bar note.
     NotReplayable { reason: &'static str },
     /// Flags block it — renders a hint directing the user at the
@@ -122,7 +122,7 @@ pub fn classify(step: &Step, cfg: &ReplayConfig) -> ReplayIntent {
     }
 }
 
-/// Pull the shell command out of a tool_use step's detail. The
+/// Pull the shell command out of a `tool_use` step's detail. The
 /// step-constructor format is deterministic:
 /// `Tool: Bash\nID: <id>\n\nInput:\n<input JSON>`.
 /// The input is pretty-printed JSON containing the `command` field.
@@ -377,8 +377,7 @@ pub fn log_replay(
     let path: std::path::PathBuf = sidecar.into();
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_millis());
     let entry = ReplayLogEntry {
         ts_ms,
         step_index,

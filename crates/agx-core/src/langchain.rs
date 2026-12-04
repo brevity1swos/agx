@@ -1,5 +1,5 @@
-//! LangChain / LangSmith trace parser. Reads the single-JSON export shape
-//! that LangSmith produces via the "export run" button and that LangChain's
+//! `LangChain` / `LangSmith` trace parser. Reads the single-JSON export shape
+//! that `LangSmith` produces via the "export run" button and that `LangChain`'s
 //! tracer emits when writing a full run tree to a file.
 //!
 //! The canonical unit is a `Run` — a dict with `id`, `run_type`, `inputs`,
@@ -12,13 +12,13 @@
 //! - Root chain run → user step pulled from its `inputs.input` / `.question`
 //!   / `.messages` (first human entry), if present
 //! - `chat_model` / `llm` run → assistant text from
-//!   `outputs.generations[0][0].message.data.content`; tool_use steps from
+//!   `outputs.generations[0][0].message.data.content`; `tool_use` steps from
 //!   `outputs.generations[0][0].message.data.tool_calls`; usage + model
 //!   from `outputs.llm_output.token_usage` + `.model_name`, with a fallback
 //!   to `extra.invocation_params.model`
-//! - `tool` run → tool_result closing the matching pending chat_model
-//!   tool_use (by `tool_call_id` when recorded, else FIFO by name), reusing
-//!   that use's id. Unmatched runs emit a paired tool_use + tool_result
+//! - `tool` run → `tool_result` closing the matching pending `chat_model`
+//!   `tool_use` (by `tool_call_id` when recorded, else FIFO by name), reusing
+//!   that use's id. Unmatched runs emit a paired `tool_use` + `tool_result`
 //!   using the run's `name`, `inputs` as the call arguments,
 //!   `outputs.output` (or the raw `outputs`) as the result, and the run
 //!   `id` as the call identifier so the label is stable across reruns.
@@ -26,13 +26,13 @@
 //!   into their children without emitting a step for the wrapper itself.
 //!
 //! Scope limits (deferred to Phase 2.3 extensions):
-//! - LangChain tracer v1 `.log` JSONL (`post` / `patch` events) — different
+//! - `LangChain` tracer v1 `.log` JSONL (`post` / `patch` events) — different
 //!   wire shape, handle if users contribute fixtures
-//! - `astream_events` JSONL from LangChain 0.2+ — typically not persisted
+//! - `astream_events` JSONL from `LangChain` 0.2+ — typically not persisted
 //! - Retriever / parser run types on the timeline — the info lives in
-//!   neighboring chat_model runs anyway
+//!   neighboring `chat_model` runs anyway
 //! - Multi-turn user-message deduplication — root-inputs extraction avoids
-//!   re-emitting the prompt in subsequent chat_model runs; if a parser
+//!   re-emitting the prompt in subsequent `chat_model` runs; if a parser
 //!   test shows duplicates, add a seen-content set.
 
 use crate::timeline::{
@@ -125,7 +125,7 @@ fn collect_runs<'a>(run: &'a Run, out: &mut Vec<&'a Run>) {
     }
 }
 
-/// Extract the human-visible prompt from a root chain run. LangChain
+/// Extract the human-visible prompt from a root chain run. `LangChain`
 /// projects use wildly different field names — try the common ones in
 /// order, then fall back to scanning `inputs.messages` for a human message.
 fn extract_user_input(run: &Run) -> Option<String> {
@@ -182,7 +182,7 @@ fn content_text(content: &serde_json::Value) -> Option<String> {
 }
 
 /// The object holding a serialized message's `content` / `tool_calls`:
-/// `data` in `messages_to_dict` output, `kwargs` in LangChain's native
+/// `data` in `messages_to_dict` output, `kwargs` in `LangChain`'s native
 /// constructor serialization, or the message itself when flat.
 fn message_body(message: &serde_json::Value) -> &serde_json::Value {
     message
@@ -191,7 +191,7 @@ fn message_body(message: &serde_json::Value) -> &serde_json::Value {
         .unwrap_or(message)
 }
 
-/// A `tool_use` emitted from a chat_model's `tool_calls[]` that no `tool`
+/// A `tool_use` emitted from a `chat_model`'s `tool_calls[]` that no `tool`
 /// run has closed yet. Kept in emission order so name-only matching is
 /// FIFO across parallel calls.
 struct PendingUse {
@@ -310,8 +310,8 @@ fn append_tool_steps(
     steps.push(res_step);
 }
 
-/// The LLM-assigned tool_call id a `tool` run executes, when the tracer
-/// recorded it. LangChain versions disagree on where it lives.
+/// The LLM-assigned `tool_call` id a `tool` run executes, when the tracer
+/// recorded it. `LangChain` versions disagree on where it lives.
 fn extract_tool_call_id(run: &Run) -> Option<&str> {
     [
         run.inputs.get("tool_call_id"),
@@ -380,7 +380,7 @@ fn extract_usage(outputs: &serde_json::Value, message: Option<&serde_json::Value
     let get = |obj: Option<&serde_json::Value>, keys: &[&str]| -> Option<u64> {
         let obj = obj?;
         for k in keys {
-            if let Some(n) = obj.get(*k).and_then(|v| v.as_u64()) {
+            if let Some(n) = obj.get(*k).and_then(serde_json::Value::as_u64) {
                 return Some(n);
             }
         }

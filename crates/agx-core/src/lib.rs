@@ -3,8 +3,8 @@
 //!
 //! This crate is the TUI-free half of the agx repo. It ships the
 //! parsers for every supported agent-trace format (Claude Code,
-//! Codex, Gemini, OpenAI-compatible, LangChain, Vercel AI SDK,
-//! OpenTelemetry GenAI — JSON + optional binary), the shared
+//! Codex, Gemini, OpenAI-compatible, `LangChain`, Vercel AI SDK,
+//! OpenTelemetry `GenAI` — JSON + optional binary), the shared
 //! [`timeline::Step`] model, cost estimation, corpus aggregation,
 //! export writers, annotation storage, and the PII scanner.
 //!

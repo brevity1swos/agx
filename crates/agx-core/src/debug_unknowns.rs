@@ -27,6 +27,7 @@ pub struct UnknownReport {
 }
 
 impl UnknownReport {
+    #[must_use]
     pub fn is_clean(&self) -> bool {
         self.unknown_top_level.is_empty()
             && self.unknown_payload_types.is_empty()
@@ -36,8 +37,7 @@ impl UnknownReport {
     pub fn print<W: Write>(&self, w: &mut W) -> io::Result<()> {
         let fmt_label = self
             .format
-            .map(|f| f.to_string())
-            .unwrap_or_else(|| "(unknown)".into());
+            .map_or_else(|| "(unknown)".into(), |f| f.to_string());
         writeln!(
             w,
             "[debug-unknowns] format={} path={} lines={}",

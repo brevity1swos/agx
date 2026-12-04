@@ -196,8 +196,8 @@ pub fn load(path: &Path) -> Result<Vec<Step>> {
     Ok(steps)
 }
 
-/// Codex payload usage shape mirrors OpenAI Responses API conventions.
-/// Accepts either snake_case (`input_tokens`) or legacy camelCase
+/// Codex payload usage shape mirrors `OpenAI` Responses API conventions.
+/// Accepts either `snake_case` (`input_tokens`) or legacy camelCase
 /// (`promptTokens`) — Codex has used both across its versions.
 fn extract_codex_usage(payload: &serde_json::Value) -> Usage {
     let Some(usage_obj) = payload.get("usage") else {
@@ -205,7 +205,7 @@ fn extract_codex_usage(payload: &serde_json::Value) -> Usage {
     };
     let get_u64 = |keys: &[&str]| -> Option<u64> {
         for k in keys {
-            if let Some(v) = usage_obj.get(*k).and_then(|v| v.as_u64()) {
+            if let Some(v) = usage_obj.get(*k).and_then(serde_json::Value::as_u64) {
                 return Some(v);
             }
         }
@@ -258,7 +258,7 @@ impl CodexTotals {
 }
 
 /// `total_token_usage` from an `event_msg` of type `token_count`. `None`
-/// for other events and for token_count events with `info: null` (Codex
+/// for other events and for `token_count` events with `info: null` (Codex
 /// emits those for rate-limit-only updates).
 fn token_count_totals(payload: &serde_json::Value) -> Option<CodexTotals> {
     if payload.get("type").and_then(|t| t.as_str()) != Some("token_count") {

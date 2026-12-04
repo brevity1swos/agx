@@ -42,7 +42,7 @@ pub enum Filter {
     Model(String),
     /// `--filter tool=X` — keep sessions that invoked tool X at least once.
     Tool(String),
-    /// `--filter errored` — keep sessions where at least one tool_result
+    /// `--filter errored` — keep sessions where at least one `tool_result`
     /// matched `is_error_result`.
     Errored,
     /// `--filter annotated` — keep sessions with at least one user note
@@ -128,20 +128,20 @@ pub struct ParsedSession {
 /// Per-model usage for one session. Usage lives on the step that
 /// carries the model (`attach_usage_to_first`), so grouping by
 /// `step.model` attributes every token exactly once.
+#[must_use]
 pub fn model_usage(steps: &[Step]) -> Vec<ModelBucket> {
     let mut buckets: Vec<ModelBucket> = Vec::new();
     for step in steps {
         let Some(model) = &step.model else { continue };
-        let idx = match buckets.iter().position(|b| &b.model == model) {
-            Some(i) => i,
-            None => {
-                buckets.push(ModelBucket {
-                    model: model.clone(),
-                    session_count: 1,
-                    ..ModelBucket::default()
-                });
-                buckets.len() - 1
-            }
+        let idx = if let Some(i) = buckets.iter().position(|b| &b.model == model) {
+            i
+        } else {
+            buckets.push(ModelBucket {
+                model: model.clone(),
+                session_count: 1,
+                ..ModelBucket::default()
+            });
+            buckets.len() - 1
         };
         let b = &mut buckets[idx];
         b.tokens_in += step.tokens_in.unwrap_or(0);
@@ -163,6 +163,7 @@ pub struct ParseError {
 /// to avoid runaway recursion on symlink loops. Errors on individual
 /// `read_dir` calls are silently skipped so permission-denied
 /// subdirectories don't abort the whole scan.
+#[must_use]
 pub fn discover_files(root: &Path, max_depth: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
     walk(root, max_depth, &mut out);
@@ -203,7 +204,7 @@ fn walk(root: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
 enum LoadOutcome {
     Ok(Format, Vec<Step>),
     /// File wasn't recognized as any session format, or was a binary
-    /// blob we shouldn't try to parse (e.g. images in an OtelProto-
+    /// blob we shouldn't try to parse (e.g. images in an `OtelProto`-
     /// detection fallback when the feature is off). Dropped silently.
     Skip,
     Err(anyhow::Error),
@@ -213,6 +214,7 @@ enum LoadOutcome {
 /// `type_complexity` lint doesn't fire on the collect site below.
 type RawLoad = (PathBuf, LoadOutcome);
 
+#[must_use]
 pub fn load_parallel(paths: &[PathBuf]) -> (Vec<ParsedSession>, Vec<ParseError>) {
     let raw: Vec<RawLoad> = if std::env::var_os("AGX_CORPUS_SERIAL").is_some() {
         paths.iter().map(|p| (p.clone(), load_one(p))).collect()
@@ -332,6 +334,7 @@ pub struct FormatBucket {
 }
 
 /// Compute corpus-level stats from the parallel-load outputs.
+#[must_use]
 pub fn aggregate(
     parsed: &[ParsedSession],
     errors: &[ParseError],
@@ -495,7 +498,7 @@ pub struct TrajectoryStats {
     pub branched_rate: f64,
     /// Fraction of sessions with ≥1 stored annotation.
     pub annotated_rate: f64,
-    /// Fraction of sessions where any tool_result matched the
+    /// Fraction of sessions where any `tool_result` matched the
     /// `is_error_result` heuristic.
     pub errored_rate: f64,
 }
@@ -513,6 +516,7 @@ fn rate(n: usize, total: usize) -> f64 {
     n as f64 / total as f64
 }
 
+#[must_use]
 pub fn compute_trajectory_stats(parsed: &[ParsedSession]) -> TrajectoryStats {
     let session_count = parsed.len();
     if session_count == 0 {
@@ -619,7 +623,7 @@ pub struct CorpusArgs {
     /// Intended for CI / eval pipelines.
     pub jsonl: bool,
     /// When true, exit with code 1 if any parse failure occurred OR any
-    /// tool_result across the corpus matched the is_error_result
+    /// `tool_result` across the corpus matched the `is_error_result`
     /// heuristic. Exit 0 otherwise. Orthogonal to the rendering mode.
     pub fail_on_errored: bool,
     /// When true, replace the default aggregate rendering with a

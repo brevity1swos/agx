@@ -107,6 +107,7 @@ pub struct App {
 }
 
 impl App {
+    #[must_use]
     pub fn new(steps: Vec<Step>, no_cost: bool) -> Self {
         let mut list_state = ListState::default();
         if !steps.is_empty() {
@@ -667,8 +668,7 @@ impl App {
             .position(|s| s.timestamp_ms.is_some_and(|ts| ts >= target))
         else {
             self.status_msg = Some(format!(
-                "no step at-or-after +{}ms from session start",
-                offset_ms
+                "no step at-or-after +{offset_ms}ms from session start"
             ));
             return;
         };
@@ -764,7 +764,7 @@ impl App {
     }
 
     /// Dispatch a `//query` semantic search. Converts the embedder's
-    /// original-index results into filtered_view positions so the
+    /// original-index results into `filtered_view` positions so the
     /// existing highlight + jump paths work without modification.
     /// When the feature is off, surfaces the rebuild hint and leaves
     /// any active string-match search state untouched.
@@ -1749,7 +1749,7 @@ fn run_loop(
                     if !app.no_cost {
                         match app.session_totals.cost_usd {
                             Some(c) => {
-                                lines.push(Line::from(format!("Estimated cost: ${c:.4} USD")))
+                                lines.push(Line::from(format!("Estimated cost: ${c:.4} USD")));
                             }
                             None => lines.push(Line::from(Span::styled(
                                 "Estimated cost: (no pricing entry for model)",
@@ -1825,9 +1825,7 @@ fn run_loop(
                     .map(|(idx, note)| {
                         let label = app
                             .steps
-                            .get(idx)
-                            .map(|s| s.label.clone())
-                            .unwrap_or_else(|| "(missing step)".into());
+                            .get(idx).map_or_else(|| "(missing step)".into(), |s| s.label.clone());
                         (idx, label, note.text.clone())
                     })
                     .collect();
@@ -1898,9 +1896,7 @@ fn run_loop(
                         .map(|&orig_idx| {
                             let label = app
                                 .steps
-                                .get(orig_idx)
-                                .map(|s| truncate(&s.label, 60))
-                                .unwrap_or_else(|| "(missing step)".into());
+                                .get(orig_idx).map_or_else(|| "(missing step)".into(), |s| truncate(&s.label, 60));
                             ListItem::new(Line::from(vec![
                                 Span::styled(
                                     format!("step {:>4}  ", orig_idx + 1),

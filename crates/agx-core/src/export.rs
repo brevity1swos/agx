@@ -1,7 +1,7 @@
 //! Session export — produces Markdown, HTML, or JSON representations of a
 //! parsed timeline. Used by the `--export md|html|json` flag.
 //!
-//! All three writers take the same inputs (steps + totals + no_cost flag)
+//! All three writers take the same inputs (steps + totals + `no_cost` flag)
 //! and return `String` — callers print to stdout or redirect to a file.
 //! No I/O happens inside this module.
 //!
@@ -78,6 +78,7 @@ pub fn json(
 /// live in a short front-matter block at the top. When `annotations` is
 /// provided, a blockquote with the note text is emitted below the meta
 /// line for any step that has one.
+#[must_use]
 pub fn markdown(
     steps: &[Step],
     totals: &SessionTotals,
@@ -168,9 +169,10 @@ fn longest_backtick_run(s: &str) -> usize {
 
 /// Render a session as self-contained HTML with inline CSS, no JS, no
 /// external assets. Color palette mirrors the TUI — cyan/user,
-/// green/assistant, yellow/tool_use, magenta/tool_result. When
+/// green/assistant, `yellow/tool_use`, `magenta/tool_result`. When
 /// `annotations` is provided, steps with a note render the text in a
 /// magenta-bordered `<div class="note">` below the meta line.
+#[must_use]
 pub fn html(
     steps: &[Step],
     totals: &SessionTotals,
@@ -337,6 +339,7 @@ fn html_escape(s: &str) -> String {
 /// The `--redact` flag takes a `Vec<String>` that agx populates from
 /// the CLI; this helper is the single point where masking happens so
 /// every export format gets identical behavior.
+#[must_use]
 pub fn apply_redactions(text: &str, patterns: &[String]) -> String {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for pat in patterns.iter().filter(|p| !p.is_empty()) {
@@ -371,7 +374,7 @@ fn json_escaped(s: &str) -> String {
     quoted[1..quoted.len() - 1].to_string()
 }
 
-/// Extract the "Input:" section of a tool_use step's detail string, which
+/// Extract the "Input:" section of a `tool_use` step's detail string, which
 /// is everything after the marker: `Tool: X\nID: Y\n\nInput:\n{input}`.
 /// Blank lines inside a raw (non-JSON) input belong to it.
 fn extract_input_section(detail: &str) -> String {
@@ -380,7 +383,7 @@ fn extract_input_section(detail: &str) -> String {
         .map_or_else(String::new, |(_, s)| s.to_string())
 }
 
-/// Extract the "Result:" section of a tool_result step's detail. Same
+/// Extract the "Result:" section of a `tool_result` step's detail. Same
 /// deterministic-format assumption as `extract_input_section`.
 fn extract_result_section(detail: &str) -> String {
     detail
@@ -388,8 +391,8 @@ fn extract_result_section(detail: &str) -> String {
         .map_or_else(String::new, |(_, s)| s.to_string())
 }
 
-/// One OpenAI fine-tuning `messages[]` entry. The schema matches the
-/// public OpenAI API (`role` + `content` + optional `tool_calls` on
+/// One `OpenAI` fine-tuning `messages[]` entry. The schema matches the
+/// public `OpenAI` API (`role` + `content` + optional `tool_calls` on
 /// assistant, `tool_call_id` on role="tool") so the emitted JSONL is
 /// directly usable with the fine-tuning / batch endpoints.
 #[derive(Debug, Serialize)]
@@ -414,10 +417,10 @@ struct OpenaiToolCall {
 #[derive(Debug, Serialize)]
 struct OpenaiFunction {
     name: String,
-    /// Arguments as a JSON-encoded string per the OpenAI spec (the
+    /// Arguments as a JSON-encoded string per the `OpenAI` spec (the
     /// value is a *string*, not an object). Agx stores the pretty-
     /// printed JSON in the step's detail section; we pass it through
-    /// verbatim, which OpenAI accepts.
+    /// verbatim, which `OpenAI` accepts.
     arguments: String,
 }
 
@@ -432,6 +435,7 @@ struct OpenaiTrajectory<'a> {
 /// place and the format-specific code stays simple. Returns the
 /// original slice unchanged (via clone) when `patterns` is empty so
 /// the common case allocates nothing extra for unused features.
+#[must_use]
 pub fn redacted_steps(steps: &[Step], patterns: &[String]) -> Vec<Step> {
     if patterns.is_empty() {
         return steps.to_vec();
@@ -475,7 +479,7 @@ fn rebuilt_label(step: &Step) -> String {
     }
 }
 
-/// Render a session as one-line OpenAI fine-tuning JSONL. Emits a
+/// Render a session as one-line `OpenAI` fine-tuning JSONL. Emits a
 /// single JSON object per session (caller typically redirects to a
 /// `.jsonl` file). Steps map to messages:
 ///
@@ -484,7 +488,7 @@ fn rebuilt_label(step: &Step) -> String {
 /// - `ToolUse` → `{role: "assistant", tool_calls: [{id, type: "function", function: {name, arguments}}]}`
 /// - `ToolResult` → `{role: "tool", tool_call_id: …, content: …}`
 ///
-/// Consecutive tool uses share one message: OpenAI requires each message
+/// Consecutive tool uses share one message: `OpenAI` requires each message
 /// with `tool_calls` to be followed by the replies to all of them.
 ///
 /// Steps without a `tool_call_id` (produced by parsers that don't

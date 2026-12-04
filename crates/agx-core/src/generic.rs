@@ -42,7 +42,7 @@ struct OpenAiUsage {
     /// Non-standard top-level field some exporters write.
     #[serde(default)]
     cached_tokens: Option<u64>,
-    /// OpenAI's own location for the cached share of `prompt_tokens`.
+    /// `OpenAI`'s own location for the cached share of `prompt_tokens`.
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
 }
@@ -69,7 +69,7 @@ struct ToolFunction {
     arguments: String,
 }
 
-/// OpenAI's wire format sends `arguments` as a JSON-encoded string, but
+/// `OpenAI`'s wire format sends `arguments` as a JSON-encoded string, but
 /// several OpenAI-compatible SDKs / dumps store the already-parsed object.
 /// Normalize both (and `null`) to the string form `prettify_arguments`
 /// expects.

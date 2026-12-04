@@ -5,7 +5,7 @@ use std::path::Path;
 /// A recognized session format.
 ///
 /// `#[non_exhaustive]` signals that new variants will land as new
-/// parsers ship (e.g. LlamaIndex, Pydantic AI). External
+/// parsers ship (e.g. `LlamaIndex`, Pydantic AI). External
 /// pattern matches must include a wildcard arm; internal matches
 /// stay exhaustive. See `docs/stability.md` for the full
 /// versioning policy.
@@ -59,7 +59,7 @@ impl fmt::Display for Format {
 /// The ordering matters. For example, a Vercel AI SDK save has
 /// `messages` at the top level (which would otherwise match Generic),
 /// so the Vercel-specific markers (`finishReason` / `stepType` /
-/// camelCase `toolCallId`) are checked first. Same story for LangChain
+/// camelCase `toolCallId`) are checked first. Same story for `LangChain`
 /// exports that happen to include a `messages` field under `inputs`.
 pub fn detect(path: &Path) -> Result<Format> {
     // Read bytes first so we can distinguish text formats from binary OTLP.

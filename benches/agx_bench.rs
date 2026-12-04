@@ -45,7 +45,7 @@ fn bench_load(c: &mut Criterion) {
             eprintln!("skipping {name}: fixture {path} not found");
             continue;
         }
-        let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let size = std::fs::metadata(p).map_or(0, |m| m.len());
         group.throughput(Throughput::Bytes(size));
         group.bench_with_input(BenchmarkId::from_parameter(name), path, |b, path| {
             b.iter(|| {

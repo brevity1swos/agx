@@ -21,7 +21,7 @@ enum ExportFormat {
     Md,
     Html,
     Json,
-    /// OpenAI fine-tuning JSONL (one JSON object per session,
+    /// `OpenAI` fine-tuning JSONL (one JSON object per session,
     /// `{messages: [{role, content, tool_calls?, tool_call_id?}]}`).
     /// See docs/suite-conventions.md §5 for the stability contract.
     #[value(name = "trajectory-openai")]
@@ -176,7 +176,7 @@ struct Cli {
     experimental_replay: bool,
 
     /// Phase 5.4 — allow shell-backend replays. Requires
-    /// `--experimental-replay`. When set, `R` on a Bash tool_use
+    /// `--experimental-replay`. When set, `R` on a Bash `tool_use`
     /// step spawns `/bin/sh -c "<command>"` (with per-invocation
     /// confirm). Output appends to `<session>.replay.log` as JSONL;
     /// the original session file is never modified.
@@ -275,7 +275,7 @@ struct CorpusArgs {
 
     /// Replace the default aggregate output with a distributional
     /// breakdown: per-session percentiles (min / p50 / p90 / p99 /
-    /// max / mean / total) for steps, tool calls, tokens_in, tokens_out;
+    /// max / mean / total) for steps, tool calls, `tokens_in`, `tokens_out`;
     /// plus branched / annotated / errored rates. Combines with
     /// `--json` for machine-readable output. Phase 6.2 spot-check
     /// for dataset prep.
@@ -384,7 +384,7 @@ fn run_doctor(args: &DoctorArgs) -> Result<()> {
         .iter()
         .filter(|v| v.is_some())
         .count();
-    println!("\nstepwise suite: {} of 3 siblings present", detected);
+    println!("\nstepwise suite: {detected} of 3 siblings present");
     Ok(())
 }
 
@@ -397,8 +397,8 @@ fn sibling_json(version: &Option<String>) -> serde_json::Value {
 
 fn print_sibling(label: &str, version: Option<&str>) {
     match version {
-        Some(v) => println!("  {:<10} ok     ({v})", label),
-        None => println!("  {:<10} missing", label),
+        Some(v) => println!("  {label:<10} ok     ({v})"),
+        None => println!("  {label:<10} missing"),
     }
 }
 
@@ -978,7 +978,7 @@ fn run() -> Result<()> {
             match totals.cost_usd {
                 Some(c) => println!("  estimated cost: ${c:.4} USD"),
                 None if totals.has_tokens() => {
-                    println!("  estimated cost: (unknown — no pricing entry for model)")
+                    println!("  estimated cost: (unknown — no pricing entry for model)");
                 }
                 None => {}
             }

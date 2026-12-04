@@ -4,8 +4,8 @@
 //!
 //! - Match    — default foreground, both sides populated
 //! - Differ   — yellow (structure aligns, content drifted)
-//! - LeftOnly — left side dim, right side shows the gray "(absent)"
-//! - RightOnly — symmetric
+//! - `LeftOnly` — left side dim, right side shows the gray "(absent)"
+//! - `RightOnly` — symmetric
 //!
 //! Navigation mirrors the per-session and corpus TUIs — j/k/g/G/
 //! Home/End/PgUp/PgDn with a ?/F1 help overlay and q/Esc quit.
@@ -77,18 +77,18 @@ impl<'a> App<'a> {
             left_label: format!(
                 "{} · {}",
                 left_format,
-                left_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| left_path.display().to_string())
+                left_path.file_name().map_or_else(
+                    || left_path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned()
+                )
             ),
             right_label: format!(
                 "{} · {}",
                 right_format,
-                right_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| right_path.display().to_string())
+                right_path.file_name().map_or_else(
+                    || right_path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned()
+                )
             ),
             no_cost,
         }
@@ -187,17 +187,17 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut A
                 " agx diff — A: {} ({}{})   ↔   B: {} ({}{})   [{} match · {} differ · {} only-A · {} only-B]",
                 app.left_label,
                 format_totals_short(&app.left_totals),
-                if !app.no_cost {
-                    format_cost(&app.left_totals)
-                } else {
+                if app.no_cost {
                     String::new()
+                } else {
+                    format_cost(&app.left_totals)
                 },
                 app.right_label,
                 format_totals_short(&app.right_totals),
-                if !app.no_cost {
-                    format_cost(&app.right_totals)
-                } else {
+                if app.no_cost {
                     String::new()
+                } else {
+                    format_cost(&app.right_totals)
                 },
                 counts.matches,
                 counts.differs,
@@ -308,8 +308,7 @@ fn build_items<'a>(
                 Some(i) => {
                     let label = steps
                         .get(i)
-                        .map(|s| s.label.clone())
-                        .unwrap_or_else(|| "(?)".into());
+                        .map_or_else(|| "(?)".into(), |s| s.label.clone());
                     ListItem::new(Line::from(vec![
                         Span::styled(prefix, Style::default().fg(color)),
                         Span::styled(label, Style::default().fg(color)),

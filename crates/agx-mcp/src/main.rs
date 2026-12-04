@@ -259,7 +259,7 @@ fn parse_tool_call(params: &Value) -> std::result::Result<Tool, String> {
 }
 
 /// Parse-once cache. MCP clients commonly fire 2–6 tool calls in
-/// quick succession (summary → errors → distribution → scan_pii →
+/// quick succession (summary → errors → distribution → `scan_pii` →
 /// search …); re-parsing a 5 MB JSONL each time would make the
 /// agent-side latency scale linearly with call count for no reason.
 /// The cache is keyed on `(session_path, mtime)` so re-parsing

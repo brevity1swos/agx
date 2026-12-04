@@ -33,7 +33,7 @@ pub struct Match {
     pub snippet: String,
 }
 
-/// Known PII / credential categories. Serialized as snake_case so the
+/// Known PII / credential categories. Serialized as `snake_case` so the
 /// JSON shape is downstream-friendly.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +51,7 @@ pub enum Category {
 }
 
 impl Category {
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Category::Email => "email",

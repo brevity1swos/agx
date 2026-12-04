@@ -33,6 +33,7 @@ pub struct StepRange {
 }
 
 impl StepRange {
+    #[must_use]
     pub fn is_identity(&self) -> bool {
         self.start.is_none() && self.end.is_none()
     }
@@ -156,6 +157,7 @@ pub fn parse_step_range(raw: &str) -> Result<StepRange> {
 
 /// Build a `StepRange` from top-level `--after-step` / `--before-step`
 /// scalars. Either may be `None` for an open bound.
+#[must_use]
 pub fn step_range_from_bounds(after_step: Option<usize>, before_step: Option<usize>) -> StepRange {
     StepRange {
         start: after_step,
@@ -169,6 +171,7 @@ pub fn step_range_from_bounds(after_step: Option<usize>, before_step: Option<usi
 /// silently skipped (and the caller gets a stderr warning from
 /// `warn_if_time_filter_ignored` — kept out here so this function
 /// stays pure).
+#[must_use]
 pub fn slice_steps(
     steps: Vec<Step>,
     range: &StepRange,
@@ -182,6 +185,7 @@ pub fn slice_steps(
 /// original (pre-slice) index. Annotations and replay logs are keyed by
 /// the original index, so callers that render or persist those against
 /// a sliced view use this map to translate view positions back.
+#[must_use]
 pub fn slice_steps_indexed(
     steps: Vec<Step>,
     range: &StepRange,

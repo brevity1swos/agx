@@ -13,11 +13,11 @@
 //!
 //! - Top-level `messages[0]` with `role: "user"` → user text step
 //! - `steps[]` when present → walked in order, each step becomes a
-//!   sub-sequence of (assistant text, tool_uses, tool_results)
+//!   sub-sequence of (assistant text, `tool_uses`, `tool_results`)
 //! - Top-level `toolCalls` / `toolResults` / `text` when `steps` is absent
 //!   → treated as a single implicit step (covers the single-turn case)
 //! - Tool calls: `toolCallId` + `toolName` + `args` (args is a JSON object,
-//!   not a serialized string the way OpenAI does it)
+//!   not a serialized string the way `OpenAI` does it)
 //! - Tool results: `toolCallId` + `toolName` + `args` + `result` (result is
 //!   string or object)
 //! - Usage: `promptTokens` / `completionTokens` / `cachedInputTokens`
@@ -213,7 +213,7 @@ fn extract_usage(obj: &serde_json::Value, model: Option<&str>) -> Option<Usage> 
     let u = obj.get("usage")?;
     let get = |keys: &[&str]| -> Option<u64> {
         for k in keys {
-            if let Some(n) = u.get(*k).and_then(|v| v.as_u64()) {
+            if let Some(n) = u.get(*k).and_then(serde_json::Value::as_u64) {
                 return Some(n);
             }
         }

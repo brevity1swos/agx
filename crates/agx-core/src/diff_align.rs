@@ -10,7 +10,7 @@
 //! tool input, tool output) is computed separately per aligned pair so
 //! the TUI can color rows by "match vs input-differs vs only-one-side".
 //!
-//! Why LCS over (kind, tool_name): real agent sessions that do "the same
+//! Why LCS over (kind, `tool_name)`: real agent sessions that do "the same
 //! thing" often insert extra tool calls or assistant messages on one
 //! side. Position-based alignment fails immediately. Content-based
 //! alignment over-matches on boilerplate. Structural alignment gets you
@@ -58,7 +58,7 @@ pub enum AlignKind {
 }
 
 /// One row of the two-pane diff rendering. Exactly one of `left` /
-/// `right` is always populated for LeftOnly / RightOnly; both for
+/// `right` is always populated for `LeftOnly` / `RightOnly`; both for
 /// Match / Differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlignRow {

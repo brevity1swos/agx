@@ -1,5 +1,5 @@
 //! Desktop notifications for `--live` mode — fires when the watched
-//! session grows with a new error tool_result, when a subagent hands back
+//! session grows with a new error `tool_result`, when a subagent hands back
 //! a "tests pass" claim its transcript doesn't back, or when the session
 //! stops growing for a user-specified duration. Opt-in via
 //! `--features notifications`.
@@ -7,7 +7,7 @@
 //! # Why feature-gated
 //!
 //! `notify-rust` pulls in platform-native bindings: D-Bus on Linux,
-//! AppKit on macOS, WinRT on Windows. Users who don't run `agx --live`
+//! `AppKit` on macOS, `WinRT` on Windows. Users who don't run `agx --live`
 //! don't need any of that. Gating keeps the default binary lean and
 //! lets this feature co-exist with the equally optional
 //! `embedding-search` and `otel-proto` features without coupling.

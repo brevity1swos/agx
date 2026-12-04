@@ -6,8 +6,8 @@
 //! summary lines out of tool results, and compares the two:
 //!
 //! - **contradicted** — the last run had failures.
-//! - **stale** — files were edited (Write / Edit / MultiEdit /
-//!   NotebookEdit) after the last run, so it doesn't cover the final code.
+//! - **stale** — files were edited (Write / Edit / `MultiEdit` /
+//!   `NotebookEdit`) after the last run, so it doesn't cover the final code.
 //! - **unverified** — no parseable test run in the transcript, a last
 //!   run that executed no tests (a filter that matched nothing), or a
 //!   filtered last run behind a claim about all tests.
@@ -72,6 +72,7 @@ pub enum Verdict {
 
 impl Verdict {
     /// The verdict as it appears in `--json` output.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Supported => "supported",
@@ -100,6 +101,7 @@ pub struct ClaimCheck {
 
 /// Check `report` against `steps`. `None` when the report makes no
 /// "tests pass" claim.
+#[must_use]
 pub fn check(report: &str, steps: &[Step]) -> Option<ClaimCheck> {
     let claim = find_pass_claim(report)?;
     let claimed_count = claimed_count(&claim);
@@ -221,7 +223,7 @@ fn test_filter(input: &str) -> Option<String> {
             "pytest" => flag_value(&args, &["-k"]).or_else(|| {
                 args.iter()
                     .find(|a| a.contains("::"))
-                    .map(|a| a.to_string())
+                    .map(std::string::ToString::to_string)
             }),
             "go test" => flag_value(&args, &["-run", "--run"]),
             _ => flag_value(&args, &["-t", "--testNamePattern"]),
@@ -334,7 +336,7 @@ fn flag_value(args: &[&str], flags: &[&str]) -> Option<String> {
     args.iter().enumerate().find_map(|(i, arg)| {
         flags.iter().find_map(|flag| {
             if arg == flag {
-                args.get(i + 1).map(|v| v.to_string())
+                args.get(i + 1).map(std::string::ToString::to_string)
             } else {
                 arg.strip_prefix(flag)
                     .and_then(|rest| rest.strip_prefix('='))
