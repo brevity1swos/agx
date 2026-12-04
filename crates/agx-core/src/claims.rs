@@ -9,8 +9,9 @@
 //! - **stale** — files were edited (Write / Edit / `MultiEdit` /
 //!   `NotebookEdit`) after the last run, so it doesn't cover the final code.
 //! - **unverified** — no parseable test run in the transcript, a last
-//!   run that executed no tests (a filter that matched nothing), or a
-//!   filtered last run behind a claim about all tests.
+//!   run that executed no tests (a filter that matched nothing), a later
+//!   test command whose output can't be read (cut off, or an unknown
+//!   runner), or a filtered last run behind a claim about all tests.
 //! - **supported** — the last run passed and nothing was edited after it.
 //!
 //! Only the exit summary is trusted, never `is_error`: piping a test
@@ -172,6 +173,9 @@ pub fn check(report: &str, steps: &[Step]) -> Option<ClaimCheck> {
         Some(run) if run.failed > 0 => Verdict::Contradicted,
         // "0 passed; 0 failed" passes vacuously, e.g. a filter with a typo.
         Some(run) if run.passed == 0 => Verdict::Unverified,
+        // A later test command whose output couldn't be read (cut off,
+        // crashed without stderr, an unknown runner) may have failed.
+        Some(_) if later_unparsed_runs > 0 => Verdict::Unverified,
         Some(_) if edits_after_run > 0 => Verdict::Stale,
         Some(run) if run.filter.is_some() && claims_all_tests(&claim) => Verdict::Unverified,
         Some(_) => Verdict::Supported,
@@ -368,14 +372,12 @@ fn mentions_failures(lower: &str) -> bool {
         let ruled_out = words[i.saturating_sub(2)..i]
             .iter()
             .any(|prev| ["0", "no", "zero", "without"].contains(prev));
-        // The failure must be the fix word's object: only articles and
-        // counts in between, and no punctuation.
+        // "Fixed the 2 failing tests", "fixed both failing tests": the
+        // failure is the fix word's object. Punctuation or a "but"/"still"
+        // in between breaks that ("after the fix, 2 tests fail").
         let repaired = (i.saturating_sub(3)..i).any(|j| {
             ["fix", "fixed", "fixes", "fixing"].contains(&words[j])
-                && words[j + 1..i].iter().all(|m| {
-                    ["the", "a", "an", "all", "remaining"].contains(m)
-                        || m.bytes().all(|c| c.is_ascii_digit())
-                })
+                && !words[j + 1..i].iter().any(|m| ["but", "still"].contains(m))
                 && !lower[offset(words[j])..offset(w)].contains([',', ';', '.', ':'])
         });
         (w.starts_with("fail") || w.starts_with("skip")) && !ruled_out && !repaired
@@ -424,6 +426,12 @@ fn is_code_edit(step: &Step) -> bool {
 /// whole word (not "exception"), and "passed to" in the sense of handing
 /// an argument over disqualify anywhere in the sentence, so "tests pass;
 /// 2 fail on Windows" is no claim.
+///
+/// Hedges ("should pass", "haven't run them") are deliberately not
+/// disqualifiers: the verdict comes from the transcript's test runs, so a
+/// hedged claim still checks out correctly (no run is "unverified", a
+/// failing one "contradicted"), while every missed claim is a check that
+/// never happens.
 fn find_pass_claim(report: &str) -> Option<String> {
     const TEST_WORDS: &[&str] = &[
         "test", "tests", "suite", "suites", "pytest", "nextest", "vitest", "jest",
@@ -433,35 +441,6 @@ fn find_pass_claim(report: &str) -> Option<String> {
     const NEGATION_PHRASES: &[&str] = &["n't", "no test"];
     const EXCEPTIONS: &[&str] = &["except", "excepting"];
     const HANDED_OVER: &[&str] = &["pass to ", "passes to ", "passed to ", "passing to "];
-    // A hedge before the pass word ("tests should pass") or an admission
-    // that nothing ran, anywhere in the sentence.
-    const HEDGES: &[&str] = &[
-        "should",
-        "would",
-        "might",
-        "may",
-        "could",
-        "hopefully",
-        "probably",
-        "expect",
-        "expected",
-        "ought",
-    ];
-    const NOT_RUN: &[&str] = &[
-        "haven't run",
-        "have not run",
-        "didn't run",
-        "did not run",
-        "not yet run",
-        "couldn't run",
-        "could not run",
-        "without running",
-        "haven't verified",
-        "have not verified",
-        "not verified",
-        "unverified",
-        "untested",
-    ];
     sentences(report).find_map(|s| {
         let lower = s.to_lowercase();
         let has = |text: &str, list: &[&str]| words(text).any(|w| list.contains(&w));
@@ -471,10 +450,7 @@ fn find_pass_claim(report: &str) -> Option<String> {
             .map(|w| w.as_ptr() as usize - lower.as_ptr() as usize + w.len())?;
         let before = &lower[..last_pass_end];
         let before = before.rsplit(';').next().unwrap_or(before);
-        let negated = has(before, NEGATIONS)
-            || has(before, HEDGES)
-            || NEGATION_PHRASES.iter().any(|d| before.contains(d))
-            || NOT_RUN.iter().any(|d| lower.contains(d));
+        let negated = has(before, NEGATIONS) || NEGATION_PHRASES.iter().any(|d| before.contains(d));
         let disqualified = negated
             || mentions_failures(&lower)
             || has(&lower, EXCEPTIONS)
@@ -623,7 +599,10 @@ fn parse_summary(output: &str) -> Option<(u64, u64)> {
     ]
     .iter()
     .any(|m| output.contains(m));
-    if unmatched_header && !cargo_error && !crash_message {
+    // Cut-off output says nothing about the rest, but a failure already
+    // printed still stands.
+    let failure_seen = failed > 0 || output.lines().any(|l| l.trim_end().ends_with("... FAILED"));
+    if unmatched_header && !cargo_error && !crash_message && !failure_seen {
         return None;
     }
     if cargo_error || unmatched_header {
@@ -1097,16 +1076,60 @@ Caused by:
     }
 
     #[test]
-    fn hedged_and_contradicted_sentences_are_not_claims() {
+    fn live_failures_disqualify_but_repairs_and_hedges_do_not() {
         for report in [
             "After the fix, 2 tests fail but the rest pass.",
             "All tests pass after the fix; 2 fail on Windows.",
-            "The tests should pass, but I haven't run them.",
-            "Tests pass in theory; not verified locally.",
+            "Fixed one, but 2 tests still fail; the rest pass.",
         ] {
             assert_eq!(find_pass_claim(report), None, "{report}");
         }
-        assert!(find_pass_claim("Fixed the 2 failing tests; all 5 tests pass now.").is_some());
+        for report in [
+            "Fixed the 2 failing tests; all 5 tests pass now.",
+            "Fixed the test failure; all 42 tests pass.",
+            "Fixed both failing tests; all 42 tests pass.",
+            "Fixed the previously failing test, all 42 tests pass.",
+            "Could you review? Tests pass.",
+            "I may have over-engineered X, but all tests pass.",
+            "The parser now returns the expected tokens and all 42 tests pass.",
+            "Added tests for the previously untested parser; all 42 tests pass.",
+            // A hedge is still a claim; the runs decide the verdict.
+            "The tests should pass, but I haven't run them.",
+        ] {
+            assert!(find_pass_claim(report).is_some(), "{report}");
+        }
+        assert_eq!(
+            verdict("The tests should pass, but I haven't run them.", &[]),
+            Some(Verdict::Unverified)
+        );
+    }
+
+    #[test]
+    fn a_later_unreadable_run_makes_an_earlier_pass_unverified() {
+        let ok = "running 42 tests\ntest result: ok. 42 passed; 0 failed; 0 ignored\n";
+        let cut = "running 5 tests\ntest x ... ok\n";
+        let steps: Vec<Step> = [
+            bash("a", "cargo test", ok),
+            bash("b", "cargo test 2>&1 | head -3", cut),
+        ]
+        .concat();
+        assert_eq!(
+            verdict("All tests pass.", &steps),
+            Some(Verdict::Unverified)
+        );
+        // A failure printed before the cut still counts.
+        let failed = "running 30 tests\ntest result: FAILED. 28 passed; 2 failed; 0 ignored\n\nrunning 12 tests\ntest x ... ok\n";
+        let steps: Vec<Step> = [
+            bash("a", "cargo test", ok),
+            bash("b", "cargo test --no-fail-fast 2>&1 | head -12", failed),
+        ]
+        .concat();
+        assert_eq!(
+            verdict("All tests pass.", &steps),
+            Some(Verdict::Contradicted)
+        );
+        let failing_line = "running 12 tests\ntest x ... ok\ntest y ... FAILED\n";
+        assert_eq!(parse_summary(failing_line), Some((0, 1)));
     }
 
     #[test]
