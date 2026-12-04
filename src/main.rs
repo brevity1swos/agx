@@ -4,6 +4,7 @@
 // library.
 use agx::{
     annotations, browser, corpus, debug_unknowns, diff_tui, export, format, loader, pii, slice,
+    text::printable,
     timeline::{Step, compute_session_totals, compute_tool_stats, count_from_steps},
     tui,
 };
@@ -12,6 +13,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use loader::load_session;
 use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -27,7 +29,14 @@ enum ExportFormat {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "agx", version, about = "Step-through debugger for your agent")]
+// Session-mode flags mean nothing to a subcommand; reject the mix instead
+// of silently dropping them. `--no-cost` is global, so `corpus` reads it.
+#[command(
+    name = "agx",
+    version,
+    about = "Step-through debugger for your agent",
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
     /// Path to a session file (Claude Code JSONL, Codex CLI JSONL, or Gemini CLI JSON).
     /// Omit to browse recent sessions from ~/.claude, ~/.codex, and ~/.gemini.
@@ -72,7 +81,7 @@ struct Cli {
     /// Suppress cost estimates in --summary, stats overlay, and TUI status
     /// bar. Token counts are still shown. Use when working with unpriced
     /// custom models or when cost estimates are noise.
-    #[arg(long)]
+    #[arg(long, global = true)]
     no_cost: bool,
 
     /// Export the session to stdout in the given format instead of
@@ -129,7 +138,9 @@ struct Cli {
     range: Option<String>,
 
     /// Launch the TUI with the cursor pre-positioned at this 0-indexed
-    /// step. Clamps to the visible range (post-slice). Ignored in
+    /// step, numbered as in the full session (the indices `--export json`
+    /// and `--scan-pii` print). Under a slice, lands on the first visible
+    /// step at or after it; past the end, clamps to the last. Ignored in
     /// `--summary` / `--export` / `--diff`-text modes since those don't
     /// render a cursor. The public contract for sift's Timeline-jump
     /// integration per docs/suite-conventions.md §5 — sift's `t`
@@ -238,10 +249,6 @@ struct CorpusArgs {
     /// Emit the aggregate stats as JSON instead of a human-readable summary.
     #[arg(long)]
     json: bool,
-
-    /// Suppress cost estimates (mirror of the top-level --no-cost flag).
-    #[arg(long)]
-    no_cost: bool,
 
     /// Maximum directory-tree depth to walk. Default is 8, enough for
     /// every format's canonical storage layout (Claude Code's
@@ -452,23 +459,6 @@ fn print_subagent_children(
     }
 }
 
-/// Session files are model output and quote raw tool output, so a field can
-/// carry ESC sequences that would drive the user's terminal, or bidi
-/// overrides that reorder what is shown. Replace both with U+FFFD before
-/// printing. Newlines go too; callers print one field per line.
-fn printable(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            let bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-            if c.is_control() || bidi {
-                '\u{FFFD}'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
 fn print_subagent(sub: &agx::subagents::Subagent, depth: usize) {
     use agx::timeline::truncate;
     let pad = "  ".repeat(depth);
@@ -658,17 +648,19 @@ fn print_diff(path_a: &Path, steps_a: &[Step], path_b: &Path, steps_b: &[Step]) 
         let sign = if delta >= 0 { "+" } else { "" };
         println!(
             "    {:<20} A:{:<4} B:{:<4} ({sign}{delta})",
-            name, a.use_count, b.use_count
+            printable(name),
+            a.use_count,
+            b.use_count
         );
     }
     let only_a: Vec<&String> = names_a.difference(&names_b).collect();
     let only_b: Vec<&String> = names_b.difference(&names_a).collect();
     if !only_a.is_empty() {
-        let list: Vec<&str> = only_a.iter().map(|s| s.as_str()).collect();
+        let list: Vec<String> = only_a.iter().map(|s| printable(s)).collect();
         println!("  Tools only in A: {}", list.join(", "));
     }
     if !only_b.is_empty() {
-        let list: Vec<&str> = only_b.iter().map(|s| s.as_str()).collect();
+        let list: Vec<String> = only_b.iter().map(|s| printable(s)).collect();
         println!("  Tools only in B: {}", list.join(", "));
     }
 
@@ -727,6 +719,11 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     if cli.prints_only() {
         exit_quietly_on_closed_pipe();
+    } else if !std::io::stdout().is_terminal() {
+        // The TUI would paint escape codes into a file or pipe.
+        return Err(anyhow::anyhow!(
+            "the TUI needs a terminal on stdout; use --summary or --export to print"
+        ));
     }
 
     if let Some(shell) = cli.completions {
@@ -759,7 +756,7 @@ fn run() -> Result<()> {
             dir: args.dir,
             filters,
             json: args.json,
-            no_cost: cli.no_cost || args.no_cost,
+            no_cost: cli.no_cost,
             max_depth: args.max_depth,
             bench: args.bench,
             tui: args.tui,
@@ -782,6 +779,12 @@ fn run() -> Result<()> {
         return Err(anyhow::anyhow!(
             "--diff requires a session path as the first argument"
         ));
+    } else if cli.prints_only() {
+        // The picker is interactive and writes to stdout, which this mode
+        // owns.
+        return Err(anyhow::anyhow!(
+            "a session path is required with --summary, --export or --scan-pii"
+        ));
     } else {
         let files = browser::discover_all();
         match browser::prompt_user_to_choose(&files)? {
@@ -794,6 +797,10 @@ fn run() -> Result<()> {
         let fmt = format::detect(&session_path)?;
         let report = debug_unknowns::scan(fmt, &session_path)?;
         report.print(&mut std::io::stderr())?;
+        if let Some(other) = &cli.diff {
+            let report = debug_unknowns::scan(format::detect(other)?, other)?;
+            report.print(&mut std::io::stderr())?;
+        }
     }
 
     // Bench timing wraps the whole load path so users filing perf issues

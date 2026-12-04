@@ -60,5 +60,6 @@ pub mod semantic;
 pub mod session;
 pub mod slice;
 pub mod subagents;
+pub mod text;
 pub mod timeline;
 pub mod vercel_ai;

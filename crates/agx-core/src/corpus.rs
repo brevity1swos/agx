@@ -26,6 +26,7 @@
 
 use crate::format::{self, Format};
 use crate::loader::load_session;
+use crate::text::printable;
 use crate::timeline::{SessionTotals, Step, compute_session_totals, compute_tool_stats};
 use anyhow::{Context, Result, anyhow};
 use rayon::prelude::*;
@@ -74,7 +75,11 @@ impl Filter {
 
     fn matches(&self, parsed: &ParsedSession) -> bool {
         match self {
-            Filter::Model(m) => parsed.totals.unique_models.iter().any(|s| s == m),
+            Filter::Model(m) => parsed
+                .totals
+                .unique_models
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(m)),
             Filter::Tool(t) => parsed
                 .tool_stats
                 .iter()
@@ -802,7 +807,11 @@ fn print_text_summary(stats: &CorpusStats, dir: &Path, no_cost: bool, errors: &[
             };
             println!(
                 "  {:<28} {:>4} sess  {:>10} in  {:>10} out{}",
-                m.model, m.session_count, m.tokens_in, m.tokens_out, cost,
+                printable(&m.model),
+                m.session_count,
+                m.tokens_in,
+                m.tokens_out,
+                cost,
             );
         }
     }
@@ -819,7 +828,10 @@ fn print_text_summary(stats: &CorpusStats, dir: &Path, no_cost: bool, errors: &[
             };
             println!(
                 "  {:<28} {:>5} uses  {:>4} errors {}",
-                t.tool, t.use_count, t.error_count, err_pct,
+                printable(&t.tool),
+                t.use_count,
+                t.error_count,
+                err_pct,
             );
         }
     }
@@ -827,7 +839,11 @@ fn print_text_summary(stats: &CorpusStats, dir: &Path, no_cost: bool, errors: &[
     if !errors.is_empty() {
         println!("\nParse errors (first {}):", errors.len().min(5));
         for err in errors.iter().take(5) {
-            println!("  {}: {}", err.path.display(), err.error);
+            println!(
+                "  {}: {}",
+                printable(&err.path.display().to_string()),
+                printable(&err.error.to_string())
+            );
         }
         if errors.len() > 5 {
             println!("  ... ({} more)", errors.len() - 5);
@@ -903,7 +919,11 @@ fn print_jsonl(parsed: &[ParsedSession], errors: &[ParseError]) {
     // Parse errors on stderr so they don't corrupt the stdout stream
     // that consumers are piping into jq / xargs / a file.
     for err in errors {
-        eprintln!("agx: parse error: {}: {}", err.path.display(), err.error);
+        eprintln!(
+            "agx: parse error: {}: {}",
+            printable(&err.path.display().to_string()),
+            printable(&err.error.to_string())
+        );
     }
 }
 
