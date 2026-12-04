@@ -432,6 +432,10 @@ fn run_subagents(args: &SubagentsArgs) -> Result<()> {
         println!("\n  unlinked (no matching spawn call):");
         for sub in unlinked {
             print_subagent(sub, 2);
+            let me = Spawner::Subagent {
+                agent_id: sub.agent_id.clone(),
+            };
+            print_subagent_children(&tree.subagents, &me, 3);
         }
     }
     Ok(())
@@ -518,6 +522,10 @@ fn print_claim_check(check: &agx::claims::ClaimCheck, pad: &str) {
         (Verdict::Unverified, Some(r)) if r.passed == 0 => {
             format!("UNVERIFIED, no tests ran: {}", run.unwrap_or_default())
         }
+        (Verdict::Unverified, Some(_)) if check.later_unparsed_runs > 0 => format!(
+            "UNVERIFIED, a later test command's output couldn't be read; last readable run: {}",
+            run.unwrap_or_default()
+        ),
         (Verdict::Unverified, Some(_)) => format!(
             "UNVERIFIED, the claim covers all tests but the run was filtered: {}",
             run.unwrap_or_default()
@@ -842,11 +850,6 @@ fn run() -> Result<()> {
             let report = debug_unknowns::scan(format::detect(other)?, other)?;
             report.print(&mut std::io::stderr())?;
         }
-        // Run without a terminal (an agent, a CI log), the report is the
-        // whole job; there's no TUI to open.
-        if !prints_only && !std::io::stdout().is_terminal() {
-            return Ok(());
-        }
     }
 
     // Bench timing wraps the whole load path so users filing perf issues
@@ -897,6 +900,13 @@ fn run() -> Result<()> {
     } else {
         (steps, None)
     };
+
+    // Run without a terminal (an agent, a CI log), the --debug-unknowns
+    // report is the whole job; there's no TUI to open. Checked after the
+    // load and slice flags so bad input still fails.
+    if cli.debug_unknowns && !prints_only && !std::io::stdout().is_terminal() {
+        return Ok(());
+    }
 
     if cli.scan_pii {
         // PII scan is a non-interactive mode that takes over stdout;

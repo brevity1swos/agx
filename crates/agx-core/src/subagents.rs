@@ -98,40 +98,34 @@ pub fn subagents_dir(session: &Path) -> Option<PathBuf> {
     Some(session.with_file_name(stem).join("subagents"))
 }
 
-/// A link chain that never reaches the session (a subagent "spawned" from
-/// its own transcript, or two spawning each other, from a duplicated id)
-/// can't be placed in the tree, so those subagents become unlinked rather
-/// than vanishing from the output.
+/// A subagent whose spawn chain loops back to itself (it "spawned" itself,
+/// or two spawned each other, from a duplicated id) can't be placed in the
+/// tree, so it becomes unlinked rather than vanishing from the output.
+/// Only the loop is cut: a subagent whose parent is merely unlinked keeps
+/// its real link.
 fn demote_unreachable(
     subagents: &[Subagent],
     mut links: Vec<(Spawner, Option<usize>)>,
 ) -> Vec<(Spawner, Option<usize>)> {
-    let mut reachable = vec![false; subagents.len()];
-    loop {
-        let mut changed = false;
-        for (i, (spawner, _)) in links.iter().enumerate() {
-            if reachable[i] {
-                continue;
+    let parent = |i: usize, links: &[(Spawner, Option<usize>)]| match &links[i].0 {
+        Spawner::Subagent { agent_id } => subagents.iter().position(|s| &s.agent_id == agent_id),
+        _ => None,
+    };
+    let on_cycle: Vec<bool> = (0..subagents.len())
+        .map(|start| {
+            let mut at = parent(start, &links);
+            for _ in 0..subagents.len() {
+                match at {
+                    Some(p) if p == start => return true,
+                    Some(p) => at = parent(p, &links),
+                    None => return false,
+                }
             }
-            let parent_ok = match spawner {
-                Spawner::Session => true,
-                Spawner::Subagent { agent_id } => subagents
-                    .iter()
-                    .position(|s| &s.agent_id == agent_id)
-                    .is_some_and(|p| reachable[p]),
-                Spawner::Unknown => false,
-            };
-            if parent_ok {
-                reachable[i] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    for (i, link) in links.iter_mut().enumerate() {
-        if !reachable[i] && matches!(link.0, Spawner::Subagent { .. }) {
+            false
+        })
+        .collect();
+    for (link, cut) in links.iter_mut().zip(on_cycle) {
+        if cut {
             *link = (Spawner::Unknown, None);
         }
     }
@@ -440,6 +434,20 @@ mod tests {
 
     fn write(path: &Path, lines: &[String]) {
         fs::write(path, lines.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn a_child_of_an_unlinked_subagent_keeps_its_link() {
+        let (tmp, session) = fixture();
+        fs::remove_file(tmp.path().join("s1/subagents/agent-aaa.meta.json")).unwrap();
+        let tree = load_tree(&session).unwrap();
+        let bbb = tree.subagents.iter().find(|s| s.agent_id == "bbb").unwrap();
+        assert_eq!(
+            bbb.spawned_by,
+            Spawner::Subagent {
+                agent_id: "aaa".into()
+            }
+        );
     }
 
     #[test]
