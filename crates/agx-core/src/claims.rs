@@ -265,6 +265,22 @@ fn runner_invocations(command: &str) -> Vec<(&'static str, Vec<&str>)> {
                 }
                 args.push(word);
             }
+            // Flags that build, list or explain without running a test.
+            const RUNS_NOTHING: &[&str] = &[
+                "--no-run",
+                "--list",
+                "--list-tests",
+                "--listTests",
+                "--collect-only",
+                "--co",
+                "--help",
+                "-h",
+                "--version",
+                "-V",
+            ];
+            if args.iter().any(|a| RUNS_NOTHING.contains(a)) {
+                return None;
+            }
             Some((*runner, args))
         })
         .collect()
@@ -372,12 +388,38 @@ fn mentions_failures(lower: &str) -> bool {
         let ruled_out = words[i.saturating_sub(2)..i]
             .iter()
             .any(|prev| ["0", "no", "zero", "without"].contains(prev));
-        // "Fixed the 2 failing tests", "fixed both failing tests": the
-        // failure is the fix word's object. Punctuation or a "but"/"still"
-        // in between breaks that ("after the fix, 2 tests fail").
+        // "Fixed the 2 failing tests", "fixed both failing tests", "fixed
+        // the test failure": a completed repair whose object is the
+        // failure. Not an attempt ("tried to fix", "couldn't fix"), not a
+        // cause ("the fix made tests fail"), not across punctuation ("after
+        // the fix, 2 tests fail").
+        const OBJECT_WORDS: &[&str] = &[
+            "the",
+            "a",
+            "an",
+            "all",
+            "both",
+            "remaining",
+            "previously",
+            "flaky",
+            "test",
+            "tests",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+        ];
+        const NOT_DONE: &[&str] = &[
+            "to", "not", "t", "unable", "tried", "try", "trying", "needs", "need", "will",
+            "cannot", "can",
+        ];
         let repaired = (i.saturating_sub(3)..i).any(|j| {
-            ["fix", "fixed", "fixes", "fixing"].contains(&words[j])
-                && !words[j + 1..i].iter().any(|m| ["but", "still"].contains(m))
+            ["fixed", "fixes", "fixing"].contains(&words[j])
+                && !(j > 0 && NOT_DONE.contains(&words[j - 1]))
+                && words[j + 1..i]
+                    .iter()
+                    .all(|m| OBJECT_WORDS.contains(m) || m.bytes().all(|c| c.is_ascii_digit()))
                 && !lower[offset(words[j])..offset(w)].contains([',', ';', '.', ':'])
         });
         (w.starts_with("fail") || w.starts_with("skip")) && !ruled_out && !repaired
@@ -441,22 +483,42 @@ fn find_pass_claim(report: &str) -> Option<String> {
     const NEGATION_PHRASES: &[&str] = &["n't", "no test"];
     const EXCEPTIONS: &[&str] = &["except", "excepting"];
     const HANDED_OVER: &[&str] = &["pass to ", "passes to ", "passed to ", "passing to "];
-    sentences(report).find_map(|s| {
-        let lower = s.to_lowercase();
-        let has = |text: &str, list: &[&str]| words(text).any(|w| list.contains(&w));
-        let last_pass_end = words(&lower)
-            .filter(|w| PASS_WORDS.contains(w))
-            .last()
-            .map(|w| w.as_ptr() as usize - lower.as_ptr() as usize + w.len())?;
-        let before = &lower[..last_pass_end];
-        let before = before.rsplit(';').next().unwrap_or(before);
-        let negated = has(before, NEGATIONS) || NEGATION_PHRASES.iter().any(|d| before.contains(d));
-        let disqualified = negated
-            || mentions_failures(&lower)
-            || has(&lower, EXCEPTIONS)
-            || HANDED_OVER.iter().any(|d| lower.contains(d));
-        (has(&lower, TEST_WORDS) && !disqualified).then(|| s.trim().to_string())
-    })
+    let claims: Vec<String> = sentences(report)
+        .filter_map(|s| {
+            let lower = s.to_lowercase();
+            let has = |text: &str, list: &[&str]| words(text).any(|w| list.contains(&w));
+            let last_pass_end = words(&lower)
+                .filter(|w| PASS_WORDS.contains(w))
+                .last()
+                .map(|w| w.as_ptr() as usize - lower.as_ptr() as usize + w.len())?;
+            let before = &lower[..last_pass_end];
+            let before = before.rsplit(';').next().unwrap_or(before);
+            let negated =
+                has(before, NEGATIONS) || NEGATION_PHRASES.iter().any(|d| before.contains(d));
+            let disqualified = negated
+                || mentions_failures(&lower)
+                || has(&lower, EXCEPTIONS)
+                || HANDED_OVER.iter().any(|d| lower.contains(d));
+            (has(&lower, TEST_WORDS) && !disqualified).then(|| s.trim().to_string())
+        })
+        .collect();
+    // A hedged sentence ("the new test should pass now") is still a claim,
+    // but a plain one later in the report says more about what was run.
+    const HEDGES: &[&str] = &[
+        "should",
+        "would",
+        "might",
+        "may",
+        "could",
+        "hopefully",
+        "probably",
+    ];
+    let hedged = |c: &String| words(&c.to_lowercase()).any(|w| HEDGES.contains(&w));
+    claims
+        .iter()
+        .find(|c| !hedged(c))
+        .or_else(|| claims.first())
+        .cloned()
 }
 
 /// Split on line breaks and on ". " so "(17 tests) all pass. For each fix"
@@ -1071,6 +1133,91 @@ Caused by:
         let steps = bash("t", "cargo test 2>&1 | head -8", out);
         assert_eq!(
             verdict("All 120 tests pass.", &steps),
+            Some(Verdict::Unverified)
+        );
+    }
+
+    /// Every report phrasing raised across the review rounds, pinned so a
+    /// heuristic tweak can't trade one of them for another unnoticed.
+    #[test]
+    fn claim_phrasing_regression_table() {
+        let pass = "running 42 tests\ntest result: ok. 42 passed; 0 failed; 0 ignored\n";
+        let fail = "running 42 tests\ntest result: FAILED. 41 passed; 1 failed; 0 ignored\n";
+        let passing = bash("p", "cargo test", pass);
+        let failing = bash("f", "cargo test", fail);
+        let claims = [
+            "All 42 tests pass.",
+            "Tests pass (cargo test, 17 passed).",
+            "Ran pytest: all green.",
+            "I may have over-engineered X; tests pass.",
+            "I may have over-engineered X, but all tests pass.",
+            "Could you review? Tests pass.",
+            "The parser now returns the expected tokens and all 42 tests pass.",
+            "Refactored code that could panic and all 42 tests pass.",
+            "This should be ready: all 42 tests pass.",
+            "Added tests for the previously untested parser; all 42 tests pass.",
+            "Fixed the test failure; all 42 tests pass.",
+            "Fixed both failing tests; all 42 tests pass.",
+            "Fixed the two failing tests and all 42 tests pass.",
+            "Fixed the previously failing test, all 42 tests pass.",
+            "Fixed the 2 failing tests; all 5 tests pass now.",
+            "Fixed the parser. All 5 tests pass, no tests skipped.",
+            "Handled the error, including the exception path; tests pass.",
+            "All 5 tests pass and the parser never panics on empty input.",
+        ];
+        for report in claims {
+            assert_eq!(
+                verdict(report, &passing),
+                Some(Verdict::Supported),
+                "{report}"
+            );
+            assert_eq!(
+                verdict(report, &failing),
+                Some(Verdict::Contradicted),
+                "{report}"
+            );
+        }
+        let not_claims = [
+            "After the fix, 2 tests fail but the rest pass.",
+            "All tests pass after the fix; 2 fail on Windows.",
+            "Tried to fix the flaky failing test; the other 41 tests pass.",
+            "I could not fix the intermittently failing test; all other tests pass.",
+            "The fix made tests fail on Windows; the rest pass.",
+            "The tests don't pass yet.",
+            "Not all tests pass.",
+            "All tests pass except one.",
+        ];
+        for report in not_claims {
+            assert_eq!(verdict(report, &failing), None, "{report}");
+        }
+        // Commands that build, list or explain don't override a passing run.
+        for (cmd, out) in [
+            (
+                "cargo test --no-run",
+                "Finished `test` profile\n  Executable unittests\n",
+            ),
+            ("pytest --collect-only -q", "42 tests collected in 0.02s\n"),
+            ("npm test -- --help", "Usage: jest [--config]\n"),
+            ("cargo test -- --list", "a: test\nb: test\n"),
+        ] {
+            let steps = [passing.clone(), bash("x", cmd, out)].concat();
+            assert_eq!(
+                verdict("All 42 tests pass.", &steps),
+                Some(Verdict::Supported),
+                "{cmd}"
+            );
+        }
+        // A plain claim later in the report wins over an earlier hedged one.
+        let filtered = bash(
+            "n",
+            "cargo test new_case",
+            "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 41 filtered out\n",
+        );
+        assert_eq!(
+            verdict(
+                "The new_case test should pass now. All 42 tests pass.",
+                &filtered
+            ),
             Some(Verdict::Unverified)
         );
     }
