@@ -667,6 +667,17 @@ fn print_diff(path_a: &Path, steps_a: &[Step], path_b: &Path, steps_b: &[Step]) 
     );
 }
 
+/// The TUIs would paint escape codes into a file or pipe.
+fn require_terminal() -> Result<()> {
+    if std::io::stdout().is_terminal() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "the TUI needs a terminal on stdout; use --summary or --export to print"
+        ))
+    }
+}
+
 /// Let a closed stdout pipe (`agx … | head`) end the process quietly, as
 /// Unix filters do, instead of panicking in `println!`.
 fn exit_quietly_on_closed_pipe() {
@@ -744,6 +755,7 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    let prints_only = cli.prints_only();
     if let Some(flag) = cli.session_flags_with_subcommand() {
         return Err(anyhow::anyhow!(
             "{flag} applies to a single session and can't be used with a subcommand"
@@ -751,11 +763,6 @@ fn run() -> Result<()> {
     }
     if cli.prints_only() {
         exit_quietly_on_closed_pipe();
-    } else if !std::io::stdout().is_terminal() {
-        // The TUI would paint escape codes into a file or pipe.
-        return Err(anyhow::anyhow!(
-            "the TUI needs a terminal on stdout; use --summary or --export to print"
-        ));
     }
 
     if let Some(shell) = cli.completions {
@@ -801,6 +808,7 @@ fn run() -> Result<()> {
         // the interactive corpus TUI itself. The bin crate owns
         // `corpus_tui::run`; thread it through as the launcher.
         return corpus::run(&corpus_args, &|parsed, stats, no_cost| {
+            require_terminal()?;
             agx::corpus_tui::run(parsed, stats, no_cost)
         });
     }
@@ -818,6 +826,7 @@ fn run() -> Result<()> {
             "a session path is required with --summary, --export or --scan-pii"
         ));
     } else {
+        require_terminal()?;
         let files = browser::discover_all();
         match browser::prompt_user_to_choose(&files)? {
             Some(p) => p,
@@ -832,6 +841,11 @@ fn run() -> Result<()> {
         if let Some(other) = &cli.diff {
             let report = debug_unknowns::scan(format::detect(other)?, other)?;
             report.print(&mut std::io::stderr())?;
+        }
+        // Run without a terminal (an agent, a CI log), the report is the
+        // whole job; there's no TUI to open.
+        if !prints_only && !std::io::stdout().is_terminal() {
+            return Ok(());
         }
     }
 
@@ -903,6 +917,7 @@ fn run() -> Result<()> {
             let fmt_a =
                 format::detect(&session_path).map_or_else(|_| "?".into(), |f| f.to_string());
             let fmt_b = format::detect(diff_path).map_or_else(|_| "?".into(), |f| f.to_string());
+            require_terminal()?;
             diff_tui::run(
                 &steps,
                 &steps_b,
@@ -1032,6 +1047,7 @@ fn run() -> Result<()> {
         allow_shell: cli.allow_shell_replay,
     };
 
+    require_terminal()?;
     tui::run(
         steps,
         reload_fn.as_deref(),
