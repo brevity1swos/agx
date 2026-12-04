@@ -286,7 +286,10 @@ fn scan_email(text: &str, step_index: usize, out: &mut Vec<Match>) {
         let Some((_, tld)) = domain.rsplit_once('.') else {
             continue;
         };
-        if tld.len() < 2 || !tld.bytes().all(|c| c.is_ascii_alphabetic()) {
+        let punycode = tld.strip_prefix("xn--").is_some_and(|rest| {
+            !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+        if !punycode && (tld.len() < 2 || !tld.bytes().all(|c| c.is_ascii_alphabetic())) {
             continue;
         }
         out.push(Match {
@@ -412,12 +415,12 @@ mod tests {
     fn package_versions_are_not_emails() {
         let mut out = Vec::new();
         scan_email(
-            "+ lodash@4.17.21\n+ @types/node@20.11.5\nmail ops@example.com.",
+            "+ lodash@4.17.21\n+ @types/node@20.11.5\nmail ops@example.com. or ivan@example.xn--p1ai",
             0,
             &mut out,
         );
         let hits: Vec<_> = out.iter().map(|m| m.snippet.as_str()).collect();
-        assert_eq!(hits, ["ops@example.com"]);
+        assert_eq!(hits, ["ops@example.com", "ivan@example.xn--p1ai"]);
     }
 
     use super::*;
