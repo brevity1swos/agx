@@ -20,13 +20,15 @@
 //!   "mcpServers": {
 //!     "agx": {
 //!       "command": "agx-mcp",
-//!       "args": ["--session", "${CLAUDE_SESSION_FILE}"]
+//!       "args": ["--session", "${AGX_SESSION}"]
 //!     }
 //!   }
 //! }
 //! ```
 //!
-//! See `docs/mcp-integration.md` for the full guide.
+//! Claude Code provides no variable holding the transcript path, so
+//! `AGX_SESSION` is one you export before starting `claude`. See
+//! `docs/mcp-integration.md` for how, and for the full guide.
 
 use anyhow::{Context, Result};
 use clap::Parser;

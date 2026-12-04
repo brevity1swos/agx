@@ -1,8 +1,13 @@
 # agx-wasm
 
-WebAssembly / TypeScript bindings for [agx-core](../agx-core/README.md).
-Drive agx's agent-trace parsers from browsers, Node, Deno, or any
-wasm-bindgen host — no native install, no Python, no terminal.
+WebAssembly / TypeScript bindings for [agx-core](../agx-core/README.md),
+for browsers, Node, Deno, or any wasm-bindgen host.
+
+> **Status:** `scan_pii` and `version` work. `load` is exported but
+> currently throws on wasm32: agx-core's parsers still read from a
+> filesystem path, which wasm32 doesn't have. Bytes-first parser entry
+> points are planned. To parse sessions today, use the `agx` CLI, the
+> `agx-mcp` server, or the Python bindings.
 
 ## Build
 
@@ -20,16 +25,9 @@ Each target produces a `pkg/` with TypeScript declarations.
 ## JS surface
 
 ```js
-import init, { load, scan_pii, version } from "agx-wasm";
+import init, { scan_pii, version } from "agx-wasm";
 
 await init();  // one-time panic-hook install
-
-// Read a session file however the host allows.
-const bytes = await fetch("session.jsonl").then(r => r.arrayBuffer());
-const steps = load("session.jsonl", new Uint8Array(bytes));
-for (const step of steps) {
-  console.log(step.kind, step.label);
-}
 
 // Arbitrary-text PII scan.
 for (const m of scan_pii("my api key is sk-abc...")) {
@@ -41,7 +39,7 @@ console.log(version());
 
 ## Schema
 
-Every Step object mirrors the stable JSON schema documented in
+Once `load` works, every Step object will mirror the stable JSON schema documented in
 [docs/eval-integration.md](https://github.com/brevity1swos/agx/blob/main/docs/eval-integration.md)
 — same field names the CLI's `--export json` emits, same shape the
 Python `agx.load` returns. Contract is versioned across the three
@@ -51,7 +49,8 @@ surfaces.
 
 WASM doesn't get a filesystem by default. The JS side owns I/O
 (File / Blob / fetch / fs.readFileSync / Deno.readFile) and passes
-raw bytes in. Format detection + parsing happen in the Rust wasm.
+raw bytes in, and format detection and parsing will happen in the Rust
+wasm once the parsers accept bytes.
 
 ## Distribution
 

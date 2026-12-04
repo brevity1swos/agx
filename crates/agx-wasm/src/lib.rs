@@ -1,8 +1,7 @@
-//! WebAssembly / TypeScript bindings for agx-core. Mirror the
-//! Python surface shape — load a session from bytes, scan text for
-//! PII, walk a corpus passed as an array of `{name, bytes}` entries
-//! (since wasm can't open filesystem paths without an explicit
-//! filesystem shim in the host).
+//! WebAssembly / TypeScript bindings for agx-core: `scan_pii` over text,
+//! `version`, and `load` (session bytes → steps). On wasm32, `load`
+//! currently returns an error because the parsers still need a
+//! filesystem path; it works on native targets (used by the tests).
 //!
 //! # Build
 //!
