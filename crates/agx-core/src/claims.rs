@@ -359,16 +359,25 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 
 /// Whether the sentence mentions failures or skips other than to rule them
 /// out: "2 failed" does, "0 failed" and "without any failures" don't.
-/// "Fixed the 2 failing tests" reports a repair, not a failure.
+/// "Fixed the 2 failing tests" reports a repair, not a failure; "after the
+/// fix, 2 tests fail" still mentions one.
 fn mentions_failures(lower: &str) -> bool {
     let words: Vec<&str> = words(lower).collect();
+    let offset = |w: &str| w.as_ptr() as usize - lower.as_ptr() as usize;
     words.iter().enumerate().any(|(i, w)| {
         let ruled_out = words[i.saturating_sub(2)..i]
             .iter()
             .any(|prev| ["0", "no", "zero", "without"].contains(prev));
-        let repaired = words[i.saturating_sub(3)..i]
-            .iter()
-            .any(|prev| ["fix", "fixed", "fixes", "fixing"].contains(prev));
+        // The failure must be the fix word's object: only articles and
+        // counts in between, and no punctuation.
+        let repaired = (i.saturating_sub(3)..i).any(|j| {
+            ["fix", "fixed", "fixes", "fixing"].contains(&words[j])
+                && words[j + 1..i].iter().all(|m| {
+                    ["the", "a", "an", "all", "remaining"].contains(m)
+                        || m.bytes().all(|c| c.is_ascii_digit())
+                })
+                && !lower[offset(words[j])..offset(w)].contains([',', ';', '.', ':'])
+        });
         (w.starts_with("fail") || w.starts_with("skip")) && !ruled_out && !repaired
     })
 }
@@ -424,6 +433,35 @@ fn find_pass_claim(report: &str) -> Option<String> {
     const NEGATION_PHRASES: &[&str] = &["n't", "no test"];
     const EXCEPTIONS: &[&str] = &["except", "excepting"];
     const HANDED_OVER: &[&str] = &["pass to ", "passes to ", "passed to ", "passing to "];
+    // A hedge before the pass word ("tests should pass") or an admission
+    // that nothing ran, anywhere in the sentence.
+    const HEDGES: &[&str] = &[
+        "should",
+        "would",
+        "might",
+        "may",
+        "could",
+        "hopefully",
+        "probably",
+        "expect",
+        "expected",
+        "ought",
+    ];
+    const NOT_RUN: &[&str] = &[
+        "haven't run",
+        "have not run",
+        "didn't run",
+        "did not run",
+        "not yet run",
+        "couldn't run",
+        "could not run",
+        "without running",
+        "haven't verified",
+        "have not verified",
+        "not verified",
+        "unverified",
+        "untested",
+    ];
     sentences(report).find_map(|s| {
         let lower = s.to_lowercase();
         let has = |text: &str, list: &[&str]| words(text).any(|w| list.contains(&w));
@@ -433,7 +471,10 @@ fn find_pass_claim(report: &str) -> Option<String> {
             .map(|w| w.as_ptr() as usize - lower.as_ptr() as usize + w.len())?;
         let before = &lower[..last_pass_end];
         let before = before.rsplit(';').next().unwrap_or(before);
-        let negated = has(before, NEGATIONS) || NEGATION_PHRASES.iter().any(|d| before.contains(d));
+        let negated = has(before, NEGATIONS)
+            || has(before, HEDGES)
+            || NEGATION_PHRASES.iter().any(|d| before.contains(d))
+            || NOT_RUN.iter().any(|d| lower.contains(d));
         let disqualified = negated
             || mentions_failures(&lower)
             || has(&lower, EXCEPTIONS)
@@ -496,9 +537,10 @@ fn split_result_detail(detail: &str) -> (&str, String) {
 /// A cargo test binary that crashes (stack overflow, SIGABRT) prints no
 /// `test result:` line and cargo stops there, so the lines that were
 /// printed all pass. The crash shows as `error: test failed` /
-/// `process didn't exit successfully`, or, when stderr wasn't captured,
-/// as a `running N tests` header with no result line to match; either
-/// counts as one failure.
+/// `process didn't exit successfully`, or as a `running N tests` header
+/// with no result line plus a crash message (stack overflow, signal);
+/// either counts as one failure. A header with no result and no crash
+/// message is output cut short (`| head`), so nothing can be said.
 fn parse_summary(output: &str) -> Option<(u64, u64)> {
     let mut found = false;
     let mut found_js = false;
@@ -571,7 +613,20 @@ fn parse_summary(output: &str) -> Option<(u64, u64)> {
     if found_js && failed == 0 {
         failed = failed_files;
     }
-    if cargo_error || cargo_headers > cargo_results {
+    let unmatched_header = cargo_headers > cargo_results;
+    let crash_message = [
+        "has overflowed its stack",
+        "fatal runtime error",
+        "(signal: ",
+        "SIGABRT",
+        "SIGSEGV",
+    ]
+    .iter()
+    .any(|m| output.contains(m));
+    if unmatched_header && !cargo_error && !crash_message {
+        return None;
+    }
+    if cargo_error || unmatched_header {
         found = true;
         failed = failed.max(1);
     }
@@ -1031,6 +1086,30 @@ Caused by:
 ";
 
     #[test]
+    fn truncated_cargo_output_is_unverified_not_a_crash() {
+        let out = "running 120 tests\ntest a ... ok\ntest b ... ok\n";
+        assert_eq!(parse_summary(out), None);
+        let steps = bash("t", "cargo test 2>&1 | head -8", out);
+        assert_eq!(
+            verdict("All 120 tests pass.", &steps),
+            Some(Verdict::Unverified)
+        );
+    }
+
+    #[test]
+    fn hedged_and_contradicted_sentences_are_not_claims() {
+        for report in [
+            "After the fix, 2 tests fail but the rest pass.",
+            "All tests pass after the fix; 2 fail on Windows.",
+            "The tests should pass, but I haven't run them.",
+            "Tests pass in theory; not verified locally.",
+        ] {
+            assert_eq!(find_pass_claim(report), None, "{report}");
+        }
+        assert!(find_pass_claim("Fixed the 2 failing tests; all 5 tests pass now.").is_some());
+    }
+
+    #[test]
     fn crashed_cargo_test_binary_contradicts() {
         assert_eq!(parse_summary(CARGO_CRASH), Some((10, 1)));
         let steps = bash("t", "cargo test 2>&1", CARGO_CRASH);
@@ -1038,13 +1117,14 @@ Caused by:
             verdict("All tests pass.", &steps),
             Some(Verdict::Contradicted)
         );
-        // Without stderr, only the unmatched `running 5 tests` header is left.
+        // Without stderr, only the unmatched `running 5 tests` header is
+        // left, which is indistinguishable from output cut by `| head`.
         let stdout_only: String = CARGO_CRASH
             .lines()
             .take_while(|l| !l.starts_with("thread"))
             .map(|l| format!("{l}\n"))
             .collect();
-        assert_eq!(parse_summary(&stdout_only), Some((10, 1)));
+        assert_eq!(parse_summary(&stdout_only), None);
         // A crash in the first binary leaves no `test result:` line at all;
         // the earlier passing run must not stand in for it.
         let first_crash = "running 5 tests\ntest x ... \nthread 'x' has overflowed its stack\nfatal runtime error: stack overflow\nerror: test failed, to rerun pass `--lib`\n";
