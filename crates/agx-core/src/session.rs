@@ -170,7 +170,12 @@ pub fn load(path: &Path) -> Result<Vec<Entry>> {
         if n == 0 {
             break;
         }
-        let line = String::from_utf8_lossy(&buf);
+        // The first line may open with a UTF-8 BOM.
+        let line = String::from_utf8_lossy(if i == 0 {
+            crate::timeline::strip_utf8_bom(&buf)
+        } else {
+            &buf
+        });
         if line.trim().is_empty() {
             continue;
         }

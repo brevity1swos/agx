@@ -825,11 +825,21 @@ fn collect_tool_meta(entries: &[Entry]) -> HashMap<String, ToolMeta> {
     map
 }
 
+/// Drop a leading UTF-8 byte-order mark (`EF BB BF`, U+FEFF). Some Windows
+/// editors and PowerShell redirections write one; serde_json rejects it as
+/// an unexpected character, so every reader strips it before parsing.
+pub(crate) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 /// Read a file as text, replacing invalid UTF-8 — one mis-encoded byte in
 /// a tool result shouldn't fail a whole session. `format::detect` is lossy
-/// the same way.
+/// the same way. A leading UTF-8 BOM is dropped.
 pub(crate) fn read_lossy(path: &std::path::Path) -> std::io::Result<String> {
-    Ok(match String::from_utf8(std::fs::read(path)?) {
+    let mut bytes = std::fs::read(path)?;
+    let bom = bytes.len() - strip_utf8_bom(&bytes).len();
+    bytes.drain(..bom);
+    Ok(match String::from_utf8(bytes) {
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     })
