@@ -55,6 +55,7 @@ crates/
 │   ├── diff_align.rs       # Phase 4.1 pure alignment: LCS over (kind, tool_name) → Vec<AlignRow> for session-to-session diff
 │   ├── slice.rs            # Phase 4.2 pure slicing: duration / range parsers + slice_steps applied in main before dispatch
 │   ├── subagents.rs        # Claude Code subagent tree for `agx subagents`: <session>/subagents/ transcripts + meta.json, linked by toolUseId, hand-back reports
+│   ├── text.rs             # `printable()`: strips control and bidi characters from session text before it is printed
 │   ├── claims.rs           # Checks a hand-back's "tests pass" claim against the subagent's last shell test run (supported / contradicted / stale / unverified)
 │   ├── annotations.rs      # Phase 4.3 per-step annotations; sidecar JSON under ~/.agx/notes/, atomic rename, fault-tolerant load
 │   ├── semantic.rs         # Phase 4.4 semantic search (`//query`); feature-gated `embedding-search`, stub when off
@@ -140,8 +141,10 @@ refactors:
   require a minor-version bump and a note in the cross-tool compatibility
   table in README.
 - **`agx --jump-to <step> <session>`** — shipped (Phase 5.5). Opens the
-  TUI with the cursor on a 0-indexed step, clamped to the visible
-  (post-slice) range. Sift's `t`-keybind Timeline-jump spawns it; the
+  TUI with the cursor on a 0-indexed step, numbered as in the full
+  session (the indices `--export json` and `--scan-pii` print). Under a
+  slice or filter it lands on the first visible step at or after it;
+  past the end it clamps to the last. Sift's `t`-keybind Timeline-jump spawns it; the
   argument shape is part of the contract.
 
 Cross-tool integrations follow suite-conventions §6: feature-detect at
@@ -155,9 +158,7 @@ consumer of sift.
 ## Code Conventions
 
 - **Formatting**: default rustfmt (`cargo fmt`)
-- **Lints**: `cargo clippy --all-targets -- -D warnings` must pass clean. Pedantic clippy also clean except for two justified `#[allow]`s:
-  - `dead_code` on serde fields parsed for future use (`parent_uuid` for tree-walking, `timestamp` for time-travel, `uuid`/`role` for role-aware rendering)
-  - `too_many_lines` on `run_loop` in tui.rs — the render function is logically one operation per frame; splitting hurts readability
+- **Lints**: `cargo clippy --all-targets -- -D warnings` must pass clean (CI enforces it). Pedantic clippy is not enforced; its machine-applicable fixes have been applied, and what remains is mostly doc formatting (`doc_markdown`, `missing_errors_doc`) and deliberate numeric casts. Every `#[allow]` carries a comment saying why, e.g. `dead_code` on serde fields parsed for future use and `too_many_lines` on `run_loop` in tui.rs (the render function is logically one operation per frame).
 - **Tests**: unit tests inline via `#[cfg(test)] mod tests` in each module. Parser tests use `tempfile::NamedTempFile` to write synthetic content and pass paths to the `load()` function. Shared integration fixtures at `assets/sample_session.jsonl` (Claude Code, enriched with usage), `assets/sample_codex_session.jsonl` (Codex), `assets/sample_gemini_session.json` (Gemini), `assets/sample_generic_session.json` (generic OpenAI), `assets/sample_otel_json_traces.json` (OTel GenAI) — zero personal data. End-to-end integration tests in `tests/summary_test.rs` (CLI output snapshots) and `tests/corpus_test.rs` (no-op scaffold for anonymized real-world fixtures under `tests/corpus/`).
 - **Commits**: Conventional Commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `build:`, `perf:`)
 - **MSRV**: Rust 1.88 (floor set by dependencies: ratatui / darling / time / ort). CI `msrv` job checks it
@@ -182,7 +183,7 @@ consumer of sift.
 ## Not to Do
 
 - Do not add hosted components (web UI, cloud sync, telemetry). agx is terminal-native.
-- Do not pull in heavy dependencies. Every new dep should justify its weight against the current ~17,000 LOC (incl. tests) / lean-dep baseline. Heavy optional crates (e.g. `prost`, `opentelemetry-proto`, `fastembed-rs`, `pyo3`) must sit behind a Cargo feature flag that's off by default.
+- Do not pull in heavy dependencies. Every new dep should justify its weight against the current ~22,000 LOC (incl. tests) / lean-dep baseline. Heavy optional crates (e.g. `prost`, `opentelemetry-proto`, `fastembed-rs`, `pyo3`) must sit behind a Cargo feature flag that's off by default.
 - Do not suppress clippy warnings without a `#[allow]` + comment explaining why.
 - Do not commit real session JSONL/JSON files as fixtures. Use the synthetic fixtures in `assets/` or add new synthetic ones following the same pattern — obviously-fake UUIDs, generic content, zero personal data.
 - Do not unify the format parsers behind a shared `Entry` trait/enum "for cleanliness." Each format is different enough that unification would leak format-specific concerns into the shared type. Parsers produce `Vec<Step>` directly and the uniformity happens at the Step layer, not the Entry layer.
