@@ -153,9 +153,32 @@ fn extract_user_input(run: &Run) -> Option<String> {
                 .flatten()
                 .filter_map(|v| v.as_str())
                 .any(|t| t == "human" || t == "user");
-            let content = body.get("content").and_then(|v| v.as_str())?;
-            is_human.then(|| content.to_string())
+            let content = body.get("content").and_then(content_text)?;
+            is_human.then_some(content)
         })
+}
+
+/// Text of a message `content` field: either a plain string or a list of
+/// content blocks (`[{type: "text", text}, {type: "tool_use", ...}]`, the
+/// Anthropic shape) whose text blocks are joined with newlines. `None`
+/// when no non-blank text is present.
+fn content_text(content: &serde_json::Value) -> Option<String> {
+    let text = match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| match b {
+                serde_json::Value::String(s) => Some(s.as_str()),
+                _ if b.get("type").and_then(|t| t.as_str()) == Some("text") => {
+                    b.get("text").and_then(|t| t.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// The object holding a serialized message's `content` / `tool_calls`:
@@ -199,17 +222,13 @@ fn append_chat_model_steps(
 
     if let Some(text) = msg_data
         .and_then(|d| d.get("content"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        // `llm` (completion) runs carry plain text and no message.
-        .or_else(|| {
-            generation
-                .get("text")
-                .and_then(|v| v.as_str())
-                .filter(|s| msg_data.is_none() && !s.trim().is_empty())
-        })
+        .and_then(content_text)
+        // `llm` (completion) runs carry plain text and no message; chat
+        // runs mirror the message text there, so it is also the fallback
+        // when the message content is empty or in an unrecognized shape.
+        .or_else(|| generation.get("text").and_then(content_text))
     {
-        let mut s = assistant_text_step(text);
+        let mut s = assistant_text_step(&text);
         s.timestamp_ms = ts;
         steps.push(s);
     }
@@ -337,8 +356,27 @@ fn extract_tool_output(outputs: &serde_json::Value) -> String {
     pretty_json(outputs)
 }
 
+/// Counters `extract_usage` reads from `llm_output.token_usage`.
+const TOKEN_USAGE_COUNTERS: &[&str] = &[
+    "prompt_tokens",
+    "completion_tokens",
+    "input_tokens",
+    "output_tokens",
+    "prompt_cache_read",
+    "cache_read_tokens",
+];
+
 fn extract_usage(outputs: &serde_json::Value, message: Option<&serde_json::Value>) -> Usage {
-    let usage = outputs.get("llm_output").and_then(|v| v.get("token_usage"));
+    // An empty `{}` / null `token_usage` (some providers emit one) must not
+    // shadow the message's `usage_metadata`.
+    let usage = outputs
+        .get("llm_output")
+        .and_then(|v| v.get("token_usage"))
+        .filter(|u| {
+            TOKEN_USAGE_COUNTERS
+                .iter()
+                .any(|k| u.get(*k).is_some_and(serde_json::Value::is_u64))
+        });
     let get = |obj: Option<&serde_json::Value>, keys: &[&str]| -> Option<u64> {
         let obj = obj?;
         for k in keys {
@@ -744,6 +782,44 @@ mod tests {
         assert_eq!(steps[1].tokens_in, Some(30));
         assert_eq!(steps[1].cache_read, Some(60));
         assert_eq!(steps[1].cache_create, Some(10));
+    }
+
+    #[test]
+    fn empty_token_usage_falls_through_to_usage_metadata() {
+        for token_usage in [serde_json::json!({}), serde_json::Value::Null] {
+            let steps = steps_of(&serde_json::json!({
+                "id": "r", "run_type": "chain", "inputs": {}, "outputs": {},
+                "child_runs": [{"id": "c", "run_type": "chat_model", "inputs": {}, "outputs": {
+                    "llm_output": {"token_usage": token_usage, "model_name": "m"},
+                    "generations": [[{"text": "yo", "message": {"data": {
+                        "content": "yo",
+                        "usage_metadata": {"input_tokens": 100, "output_tokens": 5}}}}]]}}]
+            }));
+            assert_eq!(steps[0].tokens_in, Some(100), "{token_usage}");
+            assert_eq!(steps[0].tokens_out, Some(5), "{token_usage}");
+        }
+    }
+
+    #[test]
+    fn content_block_lists_render_their_text() {
+        let steps = steps_of(&serde_json::json!({
+            "id": "r", "run_type": "chain",
+            "inputs": {"messages": [{"type": "human", "content": [
+                {"type": "text", "text": "look"}, {"type": "image", "source": {}}]}]},
+            "outputs": {},
+            "child_runs": [
+                {"id": "c", "run_type": "chat_model", "inputs": {}, "outputs": {"generations": [[
+                    {"text": "", "message": {"data": {"content": [
+                        {"type": "text", "text": "first"},
+                        {"type": "tool_use", "id": "t1", "name": "x", "input": {}},
+                        {"type": "text", "text": "second"}]}}}]]}},
+                // Empty message content: fall back to generation.text.
+                {"id": "d", "run_type": "chat_model", "inputs": {}, "outputs": {"generations": [[
+                    {"text": "from text", "message": {"data": {"content": ""}}}]]}}
+            ]
+        }));
+        let text: Vec<&str> = steps.iter().map(|s| s.detail.as_str()).collect();
+        assert_eq!(text, ["look", "first\nsecond", "from text"]);
     }
 
     #[test]
