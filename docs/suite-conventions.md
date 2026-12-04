@@ -186,13 +186,14 @@ cadence. One-way coupling per §6 rule 5 is preserved: this is a second
 producer→consumer edge, not a bidirectional dependency.
 
 - **`sift export --session <id> --format json`** — emit the full ledger
-  as a stable JSON schema:
+  as a versioned JSON schema:
   `{sift_export_version: 1, session_id, started_at, ended_at,
   transcript_path, turns: [{turn, entries: [LedgerEntry]}]}`. Schema
   versioned via the integer `sift_export_version`; consumers refuse
   unknown major versions. Schema documented in
-  `docs/export-schema.md` (sift repo). Stability commitment dates
-  from Phase 1.7 ship.
+  `docs/export-schema.md` (sift repo). Experimental: the stability
+  commitment from the Phase 1.7 ship was dropped on 2026-12-04 because
+  no consumer shipped within 6 months.
 - **`sift state --session <id> --at-turn <N> --format json`** — return
   the file world at turn N as a `path → SHA-1-hex` map. Agx and other
   consumers compose this twice (turns A and B) to diff the file world
