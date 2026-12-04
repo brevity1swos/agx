@@ -36,8 +36,9 @@ struct Message {
 }
 
 /// Gemini CLI's per-message token counters. `input` includes `cached`
-/// (it comes from the API's `promptTokenCount`), and `thoughts` are
-/// billed at the output rate, so they fold into `tokens_out`.
+/// (it comes from the API's `promptTokenCount`), `tool` is the separate
+/// tool-use prompt (`toolUsePromptTokenCount`) billed as input, and
+/// `thoughts` are billed at the output rate, so they fold into `tokens_out`.
 #[derive(Debug, Deserialize)]
 struct GeminiCliTokens {
     #[serde(default)]
@@ -48,15 +49,25 @@ struct GeminiCliTokens {
     cached: Option<u64>,
     #[serde(default)]
     thoughts: Option<u64>,
+    #[serde(default)]
+    tool: Option<u64>,
 }
 
 impl GeminiCliTokens {
     fn usage(&self) -> Usage {
-        let output = match (self.output, self.thoughts) {
-            (None, None) => None,
-            (o, t) => Some(o.unwrap_or(0) + t.unwrap_or(0)),
-        };
-        Usage::from_cache_inclusive(self.input, self.cached, output)
+        Usage::from_cache_inclusive(
+            sum_counts(self.input, self.tool),
+            self.cached,
+            sum_counts(self.output, self.thoughts),
+        )
+    }
+}
+
+/// Sum of two optional counters; `None` only when both are absent.
+fn sum_counts(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
     }
 }
 
@@ -68,6 +79,26 @@ struct GeminiUsage {
     output_tokens: Option<u64>,
     #[serde(default, rename = "cachedContentTokenCount")]
     cached_tokens: Option<u64>,
+    /// Thinking tokens, not included in `candidatesTokenCount` but billed
+    /// at the output rate.
+    #[serde(default, rename = "thoughtsTokenCount")]
+    thoughts_tokens: Option<u64>,
+    /// Tool-use prompt tokens, not included in `promptTokenCount` but
+    /// billed at the input rate.
+    #[serde(default, rename = "toolUsePromptTokenCount")]
+    tool_use_prompt_tokens: Option<u64>,
+}
+
+impl GeminiUsage {
+    /// `promptTokenCount` includes `cachedContentTokenCount`, so the
+    /// cache-inclusive constructor subtracts the cached share.
+    fn usage(&self) -> Usage {
+        Usage::from_cache_inclusive(
+            sum_counts(self.prompt_tokens, self.tool_use_prompt_tokens),
+            self.cached_tokens,
+            sum_counts(self.output_tokens, self.thoughts_tokens),
+        )
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,13 +157,7 @@ pub fn load(path: &Path) -> Result<Vec<Step>> {
                     let usage = msg
                         .usage_metadata
                         .as_ref()
-                        .map(|u| {
-                            Usage::from_cache_inclusive(
-                                u.prompt_tokens,
-                                u.cached_tokens,
-                                u.output_tokens,
-                            )
-                        })
+                        .map(GeminiUsage::usage)
                         .or_else(|| msg.tokens.as_ref().map(GeminiCliTokens::usage))
                         .unwrap_or_default();
                     attach_usage_to_first(&mut steps, first_idx, msg.model.as_deref(), &usage);
@@ -385,5 +410,31 @@ mod tests {
         assert_eq!(steps[0].cache_read, Some(1000));
         assert_eq!(steps[0].tokens_out, Some(73));
         assert!(steps[0].cost_usd().is_some());
+    }
+
+    #[test]
+    fn gemini_cli_tool_tokens_count_as_input() {
+        let json = r#"{"sessionId":"s1","messages":[{"type":"gemini","content":"hi",
+            "tokens":{"input":100,"output":10,"cached":40,"thoughts":5,"tool":30}}]}"#;
+        let f = write_file(json);
+        let steps = load(f.path()).unwrap();
+        assert_eq!(steps[0].tokens_in, Some(90));
+        assert_eq!(steps[0].cache_read, Some(40));
+        assert_eq!(steps[0].tokens_out, Some(15));
+    }
+
+    #[test]
+    fn usagemetadata_counts_thoughts_and_tool_use_prompt() {
+        let json = r#"{"sessionId":"s1","messages":[{"type":"gemini","content":"hi",
+            "usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,
+                "cachedContentTokenCount":40,"thoughtsTokenCount":25,
+                "toolUsePromptTokenCount":30}}]}"#;
+        let f = write_file(json);
+        let steps = load(f.path()).unwrap();
+        // 100 prompt + 30 tool-use prompt - 40 cached.
+        assert_eq!(steps[0].tokens_in, Some(90));
+        assert_eq!(steps[0].cache_read, Some(40));
+        // 10 candidates + 25 thoughts, both at the output rate.
+        assert_eq!(steps[0].tokens_out, Some(35));
     }
 }
