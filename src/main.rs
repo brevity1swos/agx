@@ -29,14 +29,7 @@ enum ExportFormat {
 }
 
 #[derive(Parser, Debug)]
-// Session-mode flags mean nothing to a subcommand; reject the mix instead
-// of silently dropping them. `--no-cost` is global, so `corpus` reads it.
-#[command(
-    name = "agx",
-    version,
-    about = "Step-through debugger for your agent",
-    args_conflicts_with_subcommands = true
-)]
+#[command(name = "agx", version, about = "Step-through debugger for your agent")]
 struct Cli {
     /// Path to a session file (Claude Code JSONL, Codex CLI JSONL, or Gemini CLI JSON).
     /// Omit to browse recent sessions from ~/.claude, ~/.codex, and ~/.gemini.
@@ -686,6 +679,40 @@ fn exit_quietly_on_closed_pipe() {
 }
 
 impl Cli {
+    /// Session-mode flags given alongside a subcommand, which would
+    /// otherwise be silently ignored. `--no-cost` is global and `corpus`
+    /// reads it, so it isn't listed.
+    fn session_flags_with_subcommand(&self) -> Option<&'static str> {
+        self.command.as_ref()?;
+        let given = [
+            (self.session.is_some(), "a session path"),
+            (self.summary, "--summary"),
+            (self.diff.is_some(), "--diff"),
+            (self.diff_tui, "--diff-tui"),
+            (self.live, "--live"),
+            (self.debug_unknowns, "--debug-unknowns"),
+            (self.scan_pii, "--scan-pii"),
+            (self.export.is_some(), "--export"),
+            (!self.redact.is_empty(), "--redact"),
+            (self.bench, "--bench"),
+            (self.after.is_some(), "--after"),
+            (self.before.is_some(), "--before"),
+            (self.after_step.is_some(), "--after-step"),
+            (self.before_step.is_some(), "--before-step"),
+            (self.range.is_some(), "--range"),
+            (self.jump_to.is_some(), "--jump-to"),
+            (self.notify_on_error, "--notify-on-error"),
+            (self.notify_on_claims, "--notify-on-claims"),
+            (self.notify_on_idle.is_some(), "--notify-on-idle"),
+            (self.experimental_replay, "--experimental-replay"),
+            (self.allow_shell_replay, "--allow-shell-replay"),
+        ];
+        given
+            .into_iter()
+            .find(|(set, _)| *set)
+            .map(|(_, name)| name)
+    }
+
     /// Whether this invocation only prints to stdout (no TUI).
     fn prints_only(&self) -> bool {
         match &self.command {
@@ -717,6 +744,11 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(flag) = cli.session_flags_with_subcommand() {
+        return Err(anyhow::anyhow!(
+            "{flag} applies to a single session and can't be used with a subcommand"
+        ));
+    }
     if cli.prints_only() {
         exit_quietly_on_closed_pipe();
     } else if !std::io::stdout().is_terminal() {
