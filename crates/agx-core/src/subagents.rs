@@ -98,6 +98,46 @@ pub fn subagents_dir(session: &Path) -> Option<PathBuf> {
     Some(session.with_file_name(stem).join("subagents"))
 }
 
+/// A link chain that never reaches the session (a subagent "spawned" from
+/// its own transcript, or two spawning each other, from a duplicated id)
+/// can't be placed in the tree, so those subagents become unlinked rather
+/// than vanishing from the output.
+fn demote_unreachable(
+    subagents: &[Subagent],
+    mut links: Vec<(Spawner, Option<usize>)>,
+) -> Vec<(Spawner, Option<usize>)> {
+    let mut reachable = vec![false; subagents.len()];
+    loop {
+        let mut changed = false;
+        for (i, (spawner, _)) in links.iter().enumerate() {
+            if reachable[i] {
+                continue;
+            }
+            let parent_ok = match spawner {
+                Spawner::Session => true,
+                Spawner::Subagent { agent_id } => subagents
+                    .iter()
+                    .position(|s| &s.agent_id == agent_id)
+                    .is_some_and(|p| reachable[p]),
+                Spawner::Unknown => false,
+            };
+            if parent_ok {
+                reachable[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (i, link) in links.iter_mut().enumerate() {
+        if !reachable[i] && matches!(link.0, Spawner::Subagent { .. }) {
+            *link = (Spawner::Unknown, None);
+        }
+    }
+    links
+}
+
 /// Load a Claude Code session and every subagent transcript stored beside
 /// it, linking each subagent to the step that spawned it and to the
 /// reports it handed back. A session without subagents yields an empty
@@ -128,6 +168,7 @@ pub fn load_tree(session_path: &Path) -> Result<SessionTree> {
                 .map_or((Spawner::Unknown, None), |(s, i)| (s.clone(), Some(*i)))
         })
         .collect();
+    let links = demote_unreachable(&subagents, links);
 
     // Reports land in the spawner's transcript, so scan all of them.
     let mut reports = scan_handbacks(session_path)?;
@@ -399,6 +440,27 @@ mod tests {
 
     fn write(path: &Path, lines: &[String]) {
         fs::write(path, lines.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn a_subagent_linked_only_to_itself_is_listed_as_unlinked() {
+        let tmp = TempDir::new().unwrap();
+        let session = tmp.path().join("s1.jsonl");
+        write(&session, &[user("u1", "go")]);
+        let dir = tmp.path().join("s1").join("subagents");
+        fs::create_dir_all(&dir).unwrap();
+        write(
+            &dir.join("agent-aaa.jsonl"),
+            &[user("x1", "task"), agent_call("x2", "toolu_SELF")],
+        );
+        fs::write(
+            dir.join("agent-aaa.meta.json"),
+            r#"{"toolUseId":"toolu_SELF"}"#,
+        )
+        .unwrap();
+        let tree = load_tree(&session).unwrap();
+        assert!(matches!(tree.subagents[0].spawned_by, Spawner::Unknown));
+        assert_eq!(tree.subagents[0].spawn_step, None);
     }
 
     /// Parent spawns `aaa` (step 1); `aaa` spawns `bbb` (its step 1);
