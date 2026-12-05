@@ -2,6 +2,94 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.7] - 2026-12-05
+
+### Bug Fixes
+
+- Review and tech-debt sweep (pricing, claims, cli, tui, parsers) ([#26](https://github.com/brevity1swos/agx/pull/26))
+## Summary
+  Four rounds of repository review and tech-debt scanning. Each round's
+  fixes were reviewed again for regressions until the non-claims areas
+  came back clean. Every fix has a regression test.
+
+  **Costs and parsing**
+  - Fixed the Sonnet 5.5 cache-read price ($0.20 → $0.10) and added Fable
+  5.2, Mythos 5.2 and Mythos 5. Every Anthropic row was checked against
+  the live pricing page on 2026-12-04.
+  - Gemini now counts thinking and tool-use prompt tokens. LangChain reads
+  content-block lists and falls back from an empty `token_usage`. Vercel
+  picks its cache convention from the root model.
+  - Files that start with a UTF-8 BOM now load. `--after`/`--before` keep
+  steps that have no timestamp.
+
+  **Claim checker** (`agx subagents`, `--notify-on-claims`)
+  - Catches crashed `cargo test` binaries. Parses `pytest -q` and nextest
+  output.
+  - Ordinary phrasings no longer hide a claim. Commands that run no tests
+  (`--no-run`, `--list`, `--collect-only`, `--help`) are ignored.
+  - A later test command whose output can't be read makes the verdict
+  `unverified` instead of falling back to an earlier pass.
+  - A table test pins every phrasing raised during review.
+
+  **CLI and TUI**
+  - Session flags given with a subcommand are now an error; they used to
+  be silently ignored. `--no-cost` stays global.
+  - Print modes without a session path now error instead of opening the
+  picker on stdout.
+  - The TUI won't start without a terminal on stdout. A piped
+  `--debug-unknowns` prints its report and exits 0.
+  - Session text printed by `--diff` and corpus output is sanitized, so it
+  can't carry terminal escapes.
+  - `--jump-to N` now counts the step numbers that `--export json` and
+  `--scan-pii` print, mapped through any slice or filter. Before, it
+  counted visible rows.
+  - Help overlay scrolls; Ctrl+C quits or cancels a prompt; keys pressed
+  during a replay are dropped; stale notes are reported correctly.
+
+  **Other**
+  - Exports drop notes that point past the last step. The PII scan no
+  longer reports package versions as emails, and handles punycode domains.
+  - `agx subagents` shows subagents whose spawn link loops. A child of an
+  unlinked subagent keeps its link.
+  - Replay flags truncation only when bytes were dropped, and skips a
+  second process-group kill after a timeout.
+  - Docs: wasm `load()` throws on wasm32 and the README now says so; the
+  Python corpus example handles error entries; `agx-mcp` no longer uses
+  the nonexistent `CLAUDE_SESSION_FILE`; `CLAUDE.md` is updated.
+  - Debt: lockfile refreshed within semver and MSRV, which clears the
+  `lru`, `number_prefix` and yanked `pin-project-lite` audit warnings.
+  Clippy pedantic machine-applicable fixes applied.
+
+  ## Behavior changes worth a release note
+  - Top-level session flags combined with a subcommand now exit 2.
+  - `--jump-to` counts original step indices, as `--export json` and
+  `--scan-pii` number them. A slice or filter maps it to the first visible
+  step at or after N.
+  - `semantic::rank` and other agx-core signatures are unchanged in this
+  PR. New public module: `agx_core::text` (`printable`).
+
+  ## Not in this PR
+  - `docs/suite-conventions.md`: its `--jump-to <session>:<step>` form and
+  the `R` regex-lens key don't match the code. The file must stay
+  identical across rgx, agx and sift, so this needs a cross-repo change.
+  - wasm32 `load()` needs bytes-based parser entry points.
+  - `go test` output isn't parsed yet.
+
+  ## Test plan
+  - [x] `cargo test` and `clippy -D warnings` with default features,
+  `otel-proto`, `notifications` and `embedding-search`
+  - [x] clippy on `agx-py`/`agx-wasm`, `cargo fmt --check`, `cargo doc`
+  with warnings as errors, `cargo +1.88 check`, `cargo audit` (0
+  vulnerabilities)
+  - [x] Reviewers' synthetic repros rerun end to end against the built
+  binary
+  - [x] Merges cleanly with current `main` ([#25](https://github.com/brevity1swos/agx/pull/25))
+
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+  ---------
+
+
 ## [0.2.6] - 2026-12-02
 
 ### Bug Fixes
