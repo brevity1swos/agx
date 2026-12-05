@@ -1,5 +1,5 @@
-//! LangChain / LangSmith trace parser. Reads the single-JSON export shape
-//! that LangSmith produces via the "export run" button and that LangChain's
+//! `LangChain` / `LangSmith` trace parser. Reads the single-JSON export shape
+//! that `LangSmith` produces via the "export run" button and that `LangChain`'s
 //! tracer emits when writing a full run tree to a file.
 //!
 //! The canonical unit is a `Run` — a dict with `id`, `run_type`, `inputs`,
@@ -12,13 +12,13 @@
 //! - Root chain run → user step pulled from its `inputs.input` / `.question`
 //!   / `.messages` (first human entry), if present
 //! - `chat_model` / `llm` run → assistant text from
-//!   `outputs.generations[0][0].message.data.content`; tool_use steps from
+//!   `outputs.generations[0][0].message.data.content`; `tool_use` steps from
 //!   `outputs.generations[0][0].message.data.tool_calls`; usage + model
 //!   from `outputs.llm_output.token_usage` + `.model_name`, with a fallback
 //!   to `extra.invocation_params.model`
-//! - `tool` run → tool_result closing the matching pending chat_model
-//!   tool_use (by `tool_call_id` when recorded, else FIFO by name), reusing
-//!   that use's id. Unmatched runs emit a paired tool_use + tool_result
+//! - `tool` run → `tool_result` closing the matching pending `chat_model`
+//!   `tool_use` (by `tool_call_id` when recorded, else FIFO by name), reusing
+//!   that use's id. Unmatched runs emit a paired `tool_use` + `tool_result`
 //!   using the run's `name`, `inputs` as the call arguments,
 //!   `outputs.output` (or the raw `outputs`) as the result, and the run
 //!   `id` as the call identifier so the label is stable across reruns.
@@ -26,13 +26,13 @@
 //!   into their children without emitting a step for the wrapper itself.
 //!
 //! Scope limits (deferred to Phase 2.3 extensions):
-//! - LangChain tracer v1 `.log` JSONL (`post` / `patch` events) — different
+//! - `LangChain` tracer v1 `.log` JSONL (`post` / `patch` events) — different
 //!   wire shape, handle if users contribute fixtures
-//! - `astream_events` JSONL from LangChain 0.2+ — typically not persisted
+//! - `astream_events` JSONL from `LangChain` 0.2+ — typically not persisted
 //! - Retriever / parser run types on the timeline — the info lives in
-//!   neighboring chat_model runs anyway
+//!   neighboring `chat_model` runs anyway
 //! - Multi-turn user-message deduplication — root-inputs extraction avoids
-//!   re-emitting the prompt in subsequent chat_model runs; if a parser
+//!   re-emitting the prompt in subsequent `chat_model` runs; if a parser
 //!   test shows duplicates, add a seen-content set.
 
 use crate::timeline::{
@@ -125,7 +125,7 @@ fn collect_runs<'a>(run: &'a Run, out: &mut Vec<&'a Run>) {
     }
 }
 
-/// Extract the human-visible prompt from a root chain run. LangChain
+/// Extract the human-visible prompt from a root chain run. `LangChain`
 /// projects use wildly different field names — try the common ones in
 /// order, then fall back to scanning `inputs.messages` for a human message.
 fn extract_user_input(run: &Run) -> Option<String> {
@@ -153,13 +153,36 @@ fn extract_user_input(run: &Run) -> Option<String> {
                 .flatten()
                 .filter_map(|v| v.as_str())
                 .any(|t| t == "human" || t == "user");
-            let content = body.get("content").and_then(|v| v.as_str())?;
-            is_human.then(|| content.to_string())
+            let content = body.get("content").and_then(content_text)?;
+            is_human.then_some(content)
         })
 }
 
+/// Text of a message `content` field: either a plain string or a list of
+/// content blocks (`[{type: "text", text}, {type: "tool_use", ...}]`, the
+/// Anthropic shape) whose text blocks are joined with newlines. `None`
+/// when no non-blank text is present.
+fn content_text(content: &serde_json::Value) -> Option<String> {
+    let text = match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| match b {
+                serde_json::Value::String(s) => Some(s.as_str()),
+                _ if b.get("type").and_then(|t| t.as_str()) == Some("text") => {
+                    b.get("text").and_then(|t| t.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// The object holding a serialized message's `content` / `tool_calls`:
-/// `data` in `messages_to_dict` output, `kwargs` in LangChain's native
+/// `data` in `messages_to_dict` output, `kwargs` in `LangChain`'s native
 /// constructor serialization, or the message itself when flat.
 fn message_body(message: &serde_json::Value) -> &serde_json::Value {
     message
@@ -168,7 +191,7 @@ fn message_body(message: &serde_json::Value) -> &serde_json::Value {
         .unwrap_or(message)
 }
 
-/// A `tool_use` emitted from a chat_model's `tool_calls[]` that no `tool`
+/// A `tool_use` emitted from a `chat_model`'s `tool_calls[]` that no `tool`
 /// run has closed yet. Kept in emission order so name-only matching is
 /// FIFO across parallel calls.
 struct PendingUse {
@@ -199,17 +222,13 @@ fn append_chat_model_steps(
 
     if let Some(text) = msg_data
         .and_then(|d| d.get("content"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        // `llm` (completion) runs carry plain text and no message.
-        .or_else(|| {
-            generation
-                .get("text")
-                .and_then(|v| v.as_str())
-                .filter(|s| msg_data.is_none() && !s.trim().is_empty())
-        })
+        .and_then(content_text)
+        // `llm` (completion) runs carry plain text and no message; chat
+        // runs mirror the message text there, so it is also the fallback
+        // when the message content is empty or in an unrecognized shape.
+        .or_else(|| generation.get("text").and_then(content_text))
     {
-        let mut s = assistant_text_step(text);
+        let mut s = assistant_text_step(&text);
         s.timestamp_ms = ts;
         steps.push(s);
     }
@@ -291,8 +310,8 @@ fn append_tool_steps(
     steps.push(res_step);
 }
 
-/// The LLM-assigned tool_call id a `tool` run executes, when the tracer
-/// recorded it. LangChain versions disagree on where it lives.
+/// The LLM-assigned `tool_call` id a `tool` run executes, when the tracer
+/// recorded it. `LangChain` versions disagree on where it lives.
 fn extract_tool_call_id(run: &Run) -> Option<&str> {
     [
         run.inputs.get("tool_call_id"),
@@ -337,12 +356,31 @@ fn extract_tool_output(outputs: &serde_json::Value) -> String {
     pretty_json(outputs)
 }
 
+/// Counters `extract_usage` reads from `llm_output.token_usage`.
+const TOKEN_USAGE_COUNTERS: &[&str] = &[
+    "prompt_tokens",
+    "completion_tokens",
+    "input_tokens",
+    "output_tokens",
+    "prompt_cache_read",
+    "cache_read_tokens",
+];
+
 fn extract_usage(outputs: &serde_json::Value, message: Option<&serde_json::Value>) -> Usage {
-    let usage = outputs.get("llm_output").and_then(|v| v.get("token_usage"));
+    // An empty `{}` / null `token_usage` (some providers emit one) must not
+    // shadow the message's `usage_metadata`.
+    let usage = outputs
+        .get("llm_output")
+        .and_then(|v| v.get("token_usage"))
+        .filter(|u| {
+            TOKEN_USAGE_COUNTERS
+                .iter()
+                .any(|k| u.get(*k).is_some_and(serde_json::Value::is_u64))
+        });
     let get = |obj: Option<&serde_json::Value>, keys: &[&str]| -> Option<u64> {
         let obj = obj?;
         for k in keys {
-            if let Some(n) = obj.get(*k).and_then(|v| v.as_u64()) {
+            if let Some(n) = obj.get(*k).and_then(serde_json::Value::as_u64) {
                 return Some(n);
             }
         }
@@ -744,6 +782,44 @@ mod tests {
         assert_eq!(steps[1].tokens_in, Some(30));
         assert_eq!(steps[1].cache_read, Some(60));
         assert_eq!(steps[1].cache_create, Some(10));
+    }
+
+    #[test]
+    fn empty_token_usage_falls_through_to_usage_metadata() {
+        for token_usage in [serde_json::json!({}), serde_json::Value::Null] {
+            let steps = steps_of(&serde_json::json!({
+                "id": "r", "run_type": "chain", "inputs": {}, "outputs": {},
+                "child_runs": [{"id": "c", "run_type": "chat_model", "inputs": {}, "outputs": {
+                    "llm_output": {"token_usage": token_usage, "model_name": "m"},
+                    "generations": [[{"text": "yo", "message": {"data": {
+                        "content": "yo",
+                        "usage_metadata": {"input_tokens": 100, "output_tokens": 5}}}}]]}}]
+            }));
+            assert_eq!(steps[0].tokens_in, Some(100), "{token_usage}");
+            assert_eq!(steps[0].tokens_out, Some(5), "{token_usage}");
+        }
+    }
+
+    #[test]
+    fn content_block_lists_render_their_text() {
+        let steps = steps_of(&serde_json::json!({
+            "id": "r", "run_type": "chain",
+            "inputs": {"messages": [{"type": "human", "content": [
+                {"type": "text", "text": "look"}, {"type": "image", "source": {}}]}]},
+            "outputs": {},
+            "child_runs": [
+                {"id": "c", "run_type": "chat_model", "inputs": {}, "outputs": {"generations": [[
+                    {"text": "", "message": {"data": {"content": [
+                        {"type": "text", "text": "first"},
+                        {"type": "tool_use", "id": "t1", "name": "x", "input": {}},
+                        {"type": "text", "text": "second"}]}}}]]}},
+                // Empty message content: fall back to generation.text.
+                {"id": "d", "run_type": "chat_model", "inputs": {}, "outputs": {"generations": [[
+                    {"text": "from text", "message": {"data": {"content": ""}}}]]}}
+            ]
+        }));
+        let text: Vec<&str> = steps.iter().map(|s| s.detail.as_str()).collect();
+        assert_eq!(text, ["look", "first\nsecond", "from text"]);
     }
 
     #[test]

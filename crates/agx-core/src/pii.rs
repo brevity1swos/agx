@@ -33,7 +33,7 @@ pub struct Match {
     pub snippet: String,
 }
 
-/// Known PII / credential categories. Serialized as snake_case so the
+/// Known PII / credential categories. Serialized as `snake_case` so the
 /// JSON shape is downstream-friendly.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +51,7 @@ pub enum Category {
 }
 
 impl Category {
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Category::Email => "email",
@@ -275,9 +276,20 @@ fn scan_email(text: &str, step_index: usize, out: &mut Vec<Match>) {
         if end == i + 1 {
             continue;
         }
-        // The domain portion must contain a `.`.
+        // A sentence-ending `.` isn't part of the domain.
+        while end > i + 1 && bytes[end - 1] == b'.' {
+            end -= 1;
+        }
+        // The domain needs a dot and an alphabetic top-level label, which
+        // rules out package specs like `lodash@4.17.21`.
         let domain = &text[i + 1..end];
-        if !domain.contains('.') {
+        let Some((_, tld)) = domain.rsplit_once('.') else {
+            continue;
+        };
+        let punycode = tld.strip_prefix("xn--").is_some_and(|rest| {
+            !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+        if !punycode && (tld.len() < 2 || !tld.bytes().all(|c| c.is_ascii_alphabetic())) {
             continue;
         }
         out.push(Match {
@@ -399,6 +411,18 @@ fn is_base64url_byte(b: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn package_versions_are_not_emails() {
+        let mut out = Vec::new();
+        scan_email(
+            "+ lodash@4.17.21\n+ @types/node@20.11.5\nmail ops@example.com. or ivan@example.xn--p1ai",
+            0,
+            &mut out,
+        );
+        let hits: Vec<_> = out.iter().map(|m| m.snippet.as_str()).collect();
+        assert_eq!(hits, ["ops@example.com", "ivan@example.xn--p1ai"]);
+    }
+
     use super::*;
 
     #[test]

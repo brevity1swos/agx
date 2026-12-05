@@ -47,13 +47,13 @@ pub struct Step {
     /// them across the timeline. Populated by `tool_use_step` and
     /// `tool_result_step`; every format parser passes this through
     /// from its native ID field. Powers Phase 6 trajectory exports
-    /// (OpenAI fine-tuning format needs the explicit ID on each
-    /// tool_calls entry and on the matching tool message). `None`
+    /// (`OpenAI` fine-tuning format needs the explicit ID on each
+    /// `tool_calls` entry and on the matching tool message). `None`
     /// for non-tool step kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     /// The source format's own error flag for a `ToolResult` (Claude
-    /// Code's `is_error`, a LangChain run's `error`). `None` when the
+    /// Code's `is_error`, a `LangChain` run's `error`). `None` when the
     /// format doesn't record one; see `is_error_result` for how it
     /// combines with the text heuristic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,7 +140,7 @@ pub(crate) struct Usage {
 
 impl Usage {
     /// Build a `Usage` from a provider whose prompt count *includes* the
-    /// cached tokens (OpenAI `prompt_tokens` / `input_tokens`, Gemini
+    /// cached tokens (`OpenAI` `prompt_tokens` / `input_tokens`, Gemini
     /// `promptTokenCount`). agx's `tokens_in` follows Anthropic's
     /// convention — uncached input only, with cache reads counted
     /// separately — so the cached share is subtracted here. Without this,
@@ -170,7 +170,7 @@ impl Usage {
 
 /// Attach model + usage to the first step at-or-after `start` in `steps`.
 /// Assistant messages in all formats carry a single usage counter for the
-/// whole message even though agx emits multiple steps (text + tool_uses).
+/// whole message even though agx emits multiple steps (text + `tool_uses`).
 /// Attaching to the first step avoids double-counting when summing a corpus.
 pub(crate) fn attach_usage_to_first(
     steps: &mut [Step],
@@ -228,6 +228,7 @@ pub struct StepCounts {
 // containing "error:" did not fail). Shell results keep the heuristic when
 // the flag is false, because piping a failing command through `tail` hides
 // its exit code.
+#[must_use]
 pub fn is_error_result(step: &Step) -> bool {
     // Substring indicators that are safe to match without a word
     // boundary — all distinctive enough that false positives are
@@ -351,6 +352,7 @@ fn haystack_has_nonzero_exit_code(haystack: &str) -> bool {
     false
 }
 
+#[must_use]
 pub fn count_from_steps(steps: &[Step]) -> StepCounts {
     let mut c = StepCounts::default();
     for step in steps {
@@ -373,6 +375,7 @@ pub struct ToolStats {
 }
 
 impl ToolStats {
+    #[must_use]
     pub fn error_rate(&self) -> Option<f64> {
         if self.result_count == 0 {
             None
@@ -385,6 +388,7 @@ impl ToolStats {
 
 /// Aggregate per-tool statistics from a timeline. Returns a vector of
 /// `ToolStats` sorted by `use_count` descending.
+#[must_use]
 pub fn compute_tool_stats(steps: &[Step]) -> Vec<ToolStats> {
     let mut map: HashMap<String, ToolStats> = HashMap::new();
     for step in steps {
@@ -430,8 +434,8 @@ struct ToolMeta {
 /// - >1 root-level entries (parent_uuid == None): every root is a fork root.
 /// - A parent with exactly 1 child: normal linear continuation, not a fork.
 /// - Parallel tool calls are not forks: Claude Code writes one line per
-///   content block, each tool_use parented on the previous one and each
-///   tool_result on its own tool_use. So a tool_use line has both the next
+///   content block, each `tool_use` parented on the previous one and each
+///   `tool_result` on its own `tool_use`. So a `tool_use` line has both the next
 ///   block and its result as children. Tool-result entries and blocks that
 ///   continue their parent's API response (same `message.id`) don't count.
 ///
@@ -643,6 +647,7 @@ pub fn build(entries: &[Entry]) -> Vec<Step> {
     steps
 }
 
+#[must_use]
 pub fn user_text_step(text: &str) -> Step {
     Step {
         label: format!("[user]   {}", truncate(text, LABEL_PREVIEW_WIDTH)),
@@ -652,6 +657,7 @@ pub fn user_text_step(text: &str) -> Step {
     }
 }
 
+#[must_use]
 pub fn assistant_text_step(text: &str) -> Step {
     Step {
         label: format!("[asst]   {}", truncate(text, LABEL_PREVIEW_WIDTH)),
@@ -661,6 +667,7 @@ pub fn assistant_text_step(text: &str) -> Step {
     }
 }
 
+#[must_use]
 pub fn tool_use_step(id: &str, name: &str, input_pretty: &str) -> Step {
     Step {
         label: format!("[tool]   {} ({})", name, short_id(id)),
@@ -709,6 +716,7 @@ pub fn compute_durations(steps: &mut [Step]) {
 
 /// Format a duration in ms to a compact human-readable string.
 #[allow(clippy::cast_precision_loss)]
+#[must_use]
 pub fn format_duration_ms(ms: u64) -> String {
     if ms < 1_000 {
         format!("{ms}ms")
@@ -825,11 +833,21 @@ fn collect_tool_meta(entries: &[Entry]) -> HashMap<String, ToolMeta> {
     map
 }
 
+/// Drop a leading UTF-8 byte-order mark (`EF BB BF`, U+FEFF). Some Windows
+/// editors and PowerShell redirections write one; `serde_json` rejects it as
+/// an unexpected character, so every reader strips it before parsing.
+pub(crate) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 /// Read a file as text, replacing invalid UTF-8 — one mis-encoded byte in
 /// a tool result shouldn't fail a whole session. `format::detect` is lossy
-/// the same way.
+/// the same way. A leading UTF-8 BOM is dropped.
 pub(crate) fn read_lossy(path: &std::path::Path) -> std::io::Result<String> {
-    Ok(match String::from_utf8(std::fs::read(path)?) {
+    let mut bytes = std::fs::read(path)?;
+    let bom = bytes.len() - strip_utf8_bom(&bytes).len();
+    bytes.drain(..bom);
+    Ok(match String::from_utf8(bytes) {
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     })
@@ -852,6 +870,7 @@ pub(crate) fn pretty_json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
+#[must_use]
 pub fn truncate(s: &str, n: usize) -> String {
     let mut head = String::with_capacity(n);
     let mut iter = s.chars().map(|c| if c == '\n' { ' ' } else { c });

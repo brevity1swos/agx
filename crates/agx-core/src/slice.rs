@@ -33,6 +33,7 @@ pub struct StepRange {
 }
 
 impl StepRange {
+    #[must_use]
     pub fn is_identity(&self) -> bool {
         self.start.is_none() && self.end.is_none()
     }
@@ -156,6 +157,7 @@ pub fn parse_step_range(raw: &str) -> Result<StepRange> {
 
 /// Build a `StepRange` from top-level `--after-step` / `--before-step`
 /// scalars. Either may be `None` for an open bound.
+#[must_use]
 pub fn step_range_from_bounds(after_step: Option<usize>, before_step: Option<usize>) -> StepRange {
     StepRange {
         start: after_step,
@@ -169,6 +171,7 @@ pub fn step_range_from_bounds(after_step: Option<usize>, before_step: Option<usi
 /// silently skipped (and the caller gets a stderr warning from
 /// `warn_if_time_filter_ignored` — kept out here so this function
 /// stays pure).
+#[must_use]
 pub fn slice_steps(
     steps: Vec<Step>,
     range: &StepRange,
@@ -182,6 +185,7 @@ pub fn slice_steps(
 /// original (pre-slice) index. Annotations and replay logs are keyed by
 /// the original index, so callers that render or persist those against
 /// a sliced view use this map to translate view positions back.
+#[must_use]
 pub fn slice_steps_indexed(
     steps: Vec<Step>,
     range: &StepRange,
@@ -196,18 +200,28 @@ pub fn slice_steps_indexed(
     let time_anchor = has_time_filter
         .then(|| steps.iter().find_map(|s| s.timestamp_ms))
         .flatten();
+    // A step without a timestamp (Vercel AI's opening prompt, say) takes
+    // the one before it, or the first one if it leads, so a window that
+    // covers its neighbours keeps it.
+    let effective_ts: Vec<Option<u64>> = steps
+        .iter()
+        .scan(time_anchor, |last, s| {
+            if s.timestamp_ms.is_some() {
+                *last = s.timestamp_ms;
+            }
+            Some(*last)
+        })
+        .collect();
 
     steps
         .into_iter()
         .enumerate()
-        .filter(|(idx, step)| {
+        .filter(|(idx, _)| {
             if !range.contains(*idx) {
                 return false;
             }
             if let Some(start) = time_anchor {
-                let Some(ts) = step.timestamp_ms else {
-                    // Step has no timestamp in a session that does —
-                    // drop it rather than include anomalously.
+                let Some(ts) = effective_ts[*idx] else {
                     return false;
                 };
                 let offset = ts.saturating_sub(start);
@@ -249,6 +263,28 @@ mod tests {
     #[test]
     fn parse_duration_bare_integer_overflow_is_an_error() {
         assert!(parse_duration_ms("18446744073709552").is_err());
+    }
+
+    #[test]
+    fn untimestamped_steps_take_their_neighbours_time() {
+        use crate::timeline::user_text_step;
+        // Vercel AI's prompt has no timestamp; the rest do.
+        let mut steps: Vec<Step> = (0..4).map(|i| user_text_step(&format!("s{i}"))).collect();
+        for (i, s) in steps.iter_mut().enumerate().skip(1) {
+            s.timestamp_ms = Some(1_000 * i as u64);
+        }
+        steps[2].timestamp_ms = None;
+        let all = parse_step_range("..").unwrap();
+        let (kept, _) = slice_steps_indexed(steps.clone(), &all, Some(0), None);
+        assert_eq!(
+            kept.len(),
+            4,
+            "a window covering the session keeps everything"
+        );
+        // From 2s on: step 2 inherits step 1's 1s and is dropped with it.
+        let (kept, map) = slice_steps_indexed(steps, &all, Some(2_000), None);
+        assert_eq!(map, [3]);
+        assert_eq!(kept.len(), 1);
     }
 
     #[test]

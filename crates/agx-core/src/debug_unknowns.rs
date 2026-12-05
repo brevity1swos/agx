@@ -27,6 +27,7 @@ pub struct UnknownReport {
 }
 
 impl UnknownReport {
+    #[must_use]
     pub fn is_clean(&self) -> bool {
         self.unknown_top_level.is_empty()
             && self.unknown_payload_types.is_empty()
@@ -36,8 +37,7 @@ impl UnknownReport {
     pub fn print<W: Write>(&self, w: &mut W) -> io::Result<()> {
         let fmt_label = self
             .format
-            .map(|f| f.to_string())
-            .unwrap_or_else(|| "(unknown)".into());
+            .map_or_else(|| "(unknown)".into(), |f| f.to_string());
         writeln!(
             w,
             "[debug-unknowns] format={} path={} lines={}",
@@ -280,6 +280,11 @@ const OTEL_KNOWN_OPERATIONS: &[&str] = &[
     "text_completion",
     "generate_content",
     "execute_tool",
+    // Aggregate agent / workflow spans: otel_json uses them on purpose as
+    // a usage fallback (see `otel_json::is_aggregate_op`).
+    "invoke_agent",
+    "create_agent",
+    "invoke_workflow",
 ];
 
 fn scan_langchain(content: &str, report: &mut UnknownReport) -> Result<()> {
@@ -525,5 +530,36 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("reasoning"));
         assert!(s.contains("count=2"));
+    }
+
+    #[test]
+    fn otel_agent_and_workflow_operations_are_known() {
+        let span = |op: &str| {
+            format!(
+                r#"{{"attributes":[{{"key":"gen_ai.operation.name","value":{{"stringValue":"{op}"}}}}]}}"#
+            )
+        };
+        let spans: Vec<String> = [
+            "invoke_agent",
+            "create_agent",
+            "invoke_workflow",
+            "chat",
+            "mystery_op",
+        ]
+        .iter()
+        .map(|op| span(op))
+        .collect();
+        let content = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{}]}}]}}]}}"#,
+            spans.join(",")
+        );
+        let mut report = UnknownReport::default();
+        scan_otel_json(&content, &mut report).unwrap();
+        let unknown: Vec<&str> = report
+            .unknown_top_level
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(unknown, ["mystery_op"]);
     }
 }

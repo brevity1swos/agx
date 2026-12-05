@@ -26,6 +26,7 @@
 
 use crate::format::{self, Format};
 use crate::loader::load_session;
+use crate::text::printable;
 use crate::timeline::{SessionTotals, Step, compute_session_totals, compute_tool_stats};
 use anyhow::{Context, Result, anyhow};
 use rayon::prelude::*;
@@ -41,7 +42,7 @@ pub enum Filter {
     Model(String),
     /// `--filter tool=X` — keep sessions that invoked tool X at least once.
     Tool(String),
-    /// `--filter errored` — keep sessions where at least one tool_result
+    /// `--filter errored` — keep sessions where at least one `tool_result`
     /// matched `is_error_result`.
     Errored,
     /// `--filter annotated` — keep sessions with at least one user note
@@ -74,7 +75,11 @@ impl Filter {
 
     fn matches(&self, parsed: &ParsedSession) -> bool {
         match self {
-            Filter::Model(m) => parsed.totals.unique_models.iter().any(|s| s == m),
+            Filter::Model(m) => parsed
+                .totals
+                .unique_models
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(m)),
             Filter::Tool(t) => parsed
                 .tool_stats
                 .iter()
@@ -123,20 +128,20 @@ pub struct ParsedSession {
 /// Per-model usage for one session. Usage lives on the step that
 /// carries the model (`attach_usage_to_first`), so grouping by
 /// `step.model` attributes every token exactly once.
+#[must_use]
 pub fn model_usage(steps: &[Step]) -> Vec<ModelBucket> {
     let mut buckets: Vec<ModelBucket> = Vec::new();
     for step in steps {
         let Some(model) = &step.model else { continue };
-        let idx = match buckets.iter().position(|b| &b.model == model) {
-            Some(i) => i,
-            None => {
-                buckets.push(ModelBucket {
-                    model: model.clone(),
-                    session_count: 1,
-                    ..ModelBucket::default()
-                });
-                buckets.len() - 1
-            }
+        let idx = if let Some(i) = buckets.iter().position(|b| &b.model == model) {
+            i
+        } else {
+            buckets.push(ModelBucket {
+                model: model.clone(),
+                session_count: 1,
+                ..ModelBucket::default()
+            });
+            buckets.len() - 1
         };
         let b = &mut buckets[idx];
         b.tokens_in += step.tokens_in.unwrap_or(0);
@@ -158,6 +163,7 @@ pub struct ParseError {
 /// to avoid runaway recursion on symlink loops. Errors on individual
 /// `read_dir` calls are silently skipped so permission-denied
 /// subdirectories don't abort the whole scan.
+#[must_use]
 pub fn discover_files(root: &Path, max_depth: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
     walk(root, max_depth, &mut out);
@@ -198,7 +204,7 @@ fn walk(root: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
 enum LoadOutcome {
     Ok(Format, Vec<Step>),
     /// File wasn't recognized as any session format, or was a binary
-    /// blob we shouldn't try to parse (e.g. images in an OtelProto-
+    /// blob we shouldn't try to parse (e.g. images in an `OtelProto`-
     /// detection fallback when the feature is off). Dropped silently.
     Skip,
     Err(anyhow::Error),
@@ -208,6 +214,7 @@ enum LoadOutcome {
 /// `type_complexity` lint doesn't fire on the collect site below.
 type RawLoad = (PathBuf, LoadOutcome);
 
+#[must_use]
 pub fn load_parallel(paths: &[PathBuf]) -> (Vec<ParsedSession>, Vec<ParseError>) {
     let raw: Vec<RawLoad> = if std::env::var_os("AGX_CORPUS_SERIAL").is_some() {
         paths.iter().map(|p| (p.clone(), load_one(p))).collect()
@@ -327,6 +334,7 @@ pub struct FormatBucket {
 }
 
 /// Compute corpus-level stats from the parallel-load outputs.
+#[must_use]
 pub fn aggregate(
     parsed: &[ParsedSession],
     errors: &[ParseError],
@@ -490,7 +498,7 @@ pub struct TrajectoryStats {
     pub branched_rate: f64,
     /// Fraction of sessions with ≥1 stored annotation.
     pub annotated_rate: f64,
-    /// Fraction of sessions where any tool_result matched the
+    /// Fraction of sessions where any `tool_result` matched the
     /// `is_error_result` heuristic.
     pub errored_rate: f64,
 }
@@ -508,6 +516,7 @@ fn rate(n: usize, total: usize) -> f64 {
     n as f64 / total as f64
 }
 
+#[must_use]
 pub fn compute_trajectory_stats(parsed: &[ParsedSession]) -> TrajectoryStats {
     let session_count = parsed.len();
     if session_count == 0 {
@@ -614,7 +623,7 @@ pub struct CorpusArgs {
     /// Intended for CI / eval pipelines.
     pub jsonl: bool,
     /// When true, exit with code 1 if any parse failure occurred OR any
-    /// tool_result across the corpus matched the is_error_result
+    /// `tool_result` across the corpus matched the `is_error_result`
     /// heuristic. Exit 0 otherwise. Orthogonal to the rendering mode.
     pub fail_on_errored: bool,
     /// When true, replace the default aggregate rendering with a
@@ -802,7 +811,11 @@ fn print_text_summary(stats: &CorpusStats, dir: &Path, no_cost: bool, errors: &[
             };
             println!(
                 "  {:<28} {:>4} sess  {:>10} in  {:>10} out{}",
-                m.model, m.session_count, m.tokens_in, m.tokens_out, cost,
+                printable(&m.model),
+                m.session_count,
+                m.tokens_in,
+                m.tokens_out,
+                cost,
             );
         }
     }
@@ -819,7 +832,10 @@ fn print_text_summary(stats: &CorpusStats, dir: &Path, no_cost: bool, errors: &[
             };
             println!(
                 "  {:<28} {:>5} uses  {:>4} errors {}",
-                t.tool, t.use_count, t.error_count, err_pct,
+                printable(&t.tool),
+                t.use_count,
+                t.error_count,
+                err_pct,
             );
         }
     }
@@ -827,7 +843,11 @@ fn print_text_summary(stats: &CorpusStats, dir: &Path, no_cost: bool, errors: &[
     if !errors.is_empty() {
         println!("\nParse errors (first {}):", errors.len().min(5));
         for err in errors.iter().take(5) {
-            println!("  {}: {}", err.path.display(), err.error);
+            println!(
+                "  {}: {}",
+                printable(&err.path.display().to_string()),
+                printable(&err.error.to_string())
+            );
         }
         if errors.len() > 5 {
             println!("  ... ({} more)", errors.len() - 5);
@@ -903,7 +923,11 @@ fn print_jsonl(parsed: &[ParsedSession], errors: &[ParseError]) {
     // Parse errors on stderr so they don't corrupt the stdout stream
     // that consumers are piping into jq / xargs / a file.
     for err in errors {
-        eprintln!("agx: parse error: {}: {}", err.path.display(), err.error);
+        eprintln!(
+            "agx: parse error: {}: {}",
+            printable(&err.path.display().to_string()),
+            printable(&err.error.to_string())
+        );
     }
 }
 

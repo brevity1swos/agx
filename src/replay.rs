@@ -78,7 +78,7 @@ pub struct ReplayConfig {
 pub enum ReplayIntent {
     /// Flags allow it — show the confirm prompt in the status bar.
     NeedsConfirm { input: String },
-    /// Step isn't replayable (not a shell tool_use, or no known
+    /// Step isn't replayable (not a shell `tool_use`, or no known
     /// backend matches). Renders as a status-bar note.
     NotReplayable { reason: &'static str },
     /// Flags block it — renders a hint directing the user at the
@@ -122,7 +122,7 @@ pub fn classify(step: &Step, cfg: &ReplayConfig) -> ReplayIntent {
     }
 }
 
-/// Pull the shell command out of a tool_use step's detail. The
+/// Pull the shell command out of a `tool_use` step's detail. The
 /// step-constructor format is deterministic:
 /// `Tool: Bash\nID: <id>\n\nInput:\n<input JSON>`.
 /// The input is pretty-printed JSON containing the `command` field.
@@ -249,7 +249,11 @@ pub(crate) fn execute_shell_with_limits(
     let mut out_res = recv_until(&out_rx, grace_end);
     let mut err_res = recv_until(&err_rx, grace_end);
     if out_res.is_none() || err_res.is_none() {
-        kill_process_group(&mut child);
+        // After a timeout the group was already killed; signalling the
+        // PGID again could reach an unrelated group that reused it.
+        if !timed_out {
+            kill_process_group(&mut child);
+        }
         let drain_end = std::time::Instant::now() + Duration::from_millis(POST_EXIT_GRACE_MS);
         out_res = out_res.or_else(|| recv_until(&out_rx, drain_end));
         err_res = err_res.or_else(|| recv_until(&err_rx, drain_end));
@@ -325,16 +329,12 @@ fn read_capped<R: Read>(mut stream: R, cap: usize) -> (Vec<u8>, bool) {
         };
         match stream.read(&mut scratch[..want]) {
             Ok(0) => return (buf, truncated),
-            Ok(n) if remaining == 0 => {
-                // Past the cap — discard. `truncated` already set.
-                let _ = n;
-            }
+            // Past the cap: discard, and only now is anything lost, so
+            // output of exactly `cap` bytes isn't flagged.
+            Ok(_) if remaining == 0 => truncated = true,
             Ok(n) => {
                 buf.extend_from_slice(&scratch[..n]);
                 total += n;
-                if total >= cap {
-                    truncated = true;
-                }
             }
             Err(_) => return (buf, truncated),
         }
@@ -377,8 +377,7 @@ pub fn log_replay(
     let path: std::path::PathBuf = sidecar.into();
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_millis());
     let entry = ReplayLogEntry {
         ts_ms,
         step_index,
@@ -407,6 +406,14 @@ pub fn log_replay(
 mod tests {
     use super::*;
     use agx_core::timeline::{tool_use_step, user_text_step};
+
+    #[test]
+    fn read_capped_flags_truncation_only_when_bytes_are_dropped() {
+        assert_eq!(read_capped(&b"abcd"[..], 4), (b"abcd".to_vec(), false));
+        assert_eq!(read_capped(&b"abcd"[..], 3), (b"abc".to_vec(), true));
+        assert_eq!(read_capped(&b"ab"[..], 0), (Vec::new(), true));
+        assert_eq!(read_capped(&b""[..], 0), (Vec::new(), false));
+    }
 
     #[test]
     fn classify_refuses_without_experimental_flag() {

@@ -147,6 +147,7 @@ fn mtime_secs(entry: &std::fs::DirEntry) -> Option<u64> {
 }
 
 /// Format a duration-since-modified in short relative form.
+#[must_use]
 pub fn format_relative_time(modified_secs: Option<u64>) -> String {
     let Some(m) = modified_secs else {
         return "?".into();

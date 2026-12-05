@@ -17,7 +17,7 @@
 //!   current mode in the header so users can see where they are.
 //!
 //! - **Keybindings mirror the per-session TUI.** j/k/g/G/Home/End/PgUp/
-//!   PgDn behave the same way; ? / F1 open help; q / Esc exit. Enter
+//!   `PgDn` behave the same way; ? / F1 open help; q / Esc exit. Enter
 //!   (only corpus-specific) drills in. s (only corpus-specific) cycles
 //!   sort. Reduces cognitive load for users who bounce between views.
 
@@ -79,7 +79,7 @@ struct App {
     show_help: bool,
     no_cost: bool,
     /// Pre-formatted header string (corpus totals) — cached since the
-    /// underlying CorpusStats doesn't change during a TUI session.
+    /// underlying `CorpusStats` doesn't change during a TUI session.
     header: String,
 }
 
@@ -252,9 +252,10 @@ fn format_relative(mtime: Option<u64>) -> String {
 }
 
 fn short_path(path: &std::path::Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 struct TerminalGuard;

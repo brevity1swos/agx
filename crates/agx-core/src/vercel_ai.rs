@@ -13,11 +13,11 @@
 //!
 //! - Top-level `messages[0]` with `role: "user"` → user text step
 //! - `steps[]` when present → walked in order, each step becomes a
-//!   sub-sequence of (assistant text, tool_uses, tool_results)
+//!   sub-sequence of (assistant text, `tool_uses`, `tool_results`)
 //! - Top-level `toolCalls` / `toolResults` / `text` when `steps` is absent
 //!   → treated as a single implicit step (covers the single-turn case)
 //! - Tool calls: `toolCallId` + `toolName` + `args` (args is a JSON object,
-//!   not a serialized string the way OpenAI does it)
+//!   not a serialized string the way `OpenAI` does it)
 //! - Tool results: `toolCallId` + `toolName` + `args` + `result` (result is
 //!   string or object)
 //! - Usage: `promptTokens` / `completionTokens` / `cachedInputTokens`
@@ -184,8 +184,8 @@ fn append_step(step: &serde_json::Value, root: &serde_json::Value, steps: &mut V
     // root fallback can't double-count; it just carries the top-level
     // `response.modelId` into steps that don't repeat it.
     if steps.len() > first_idx {
-        let usage = extract_usage(step).unwrap_or_default();
         let model = extract_model(step).or_else(|| extract_model(root));
+        let usage = extract_usage(step, model.as_deref()).unwrap_or_default();
         attach_usage_to_first(steps, first_idx, model.as_deref(), &usage);
     }
 }
@@ -205,11 +205,15 @@ fn tool_args(entry: &serde_json::Value) -> serde_json::Value {
 /// `{promptTokens:0,completionTokens:0,totalTokens:0}` on tool-result-only
 /// steps where no LLM call happened; treating that as usage would attach
 /// misleading zero-token rows to the detail pane.
-fn extract_usage(obj: &serde_json::Value) -> Option<Usage> {
+///
+/// `model` is the resolved model for this step (the step's own, else the
+/// root's): steps often omit `response.modelId`, and the cache convention
+/// depends on the provider.
+fn extract_usage(obj: &serde_json::Value, model: Option<&str>) -> Option<Usage> {
     let u = obj.get("usage")?;
     let get = |keys: &[&str]| -> Option<u64> {
         for k in keys {
-            if let Some(n) = u.get(*k).and_then(|v| v.as_u64()) {
+            if let Some(n) = u.get(*k).and_then(serde_json::Value::as_u64) {
                 return Some(n);
             }
         }
@@ -222,8 +226,7 @@ fn extract_usage(obj: &serde_json::Value) -> Option<Usage> {
     let cached = get(&["cachedInputTokens"]);
     // `cachedInputTokens` is part of the input count for OpenAI and Google
     // models; the Anthropic provider reports uncached input separately.
-    let inclusive = cached.is_some()
-        && !extract_model(obj).is_some_and(|m| m.to_lowercase().contains("claude"));
+    let inclusive = cached.is_some() && !model.is_some_and(|m| m.to_lowercase().contains("claude"));
     let usage = if inclusive {
         Usage {
             cache_create: get(&["cacheCreationInputTokens"]),
@@ -493,14 +496,37 @@ mod tests {
     #[test]
     fn cached_input_is_subtracted_except_for_claude() {
         let usage = |model: &str| {
-            extract_usage(&serde_json::json!({
-                "usage": {"inputTokens": 1000, "cachedInputTokens": 800, "outputTokens": 5},
-                "response": {"modelId": model},
-            }))
+            extract_usage(
+                &serde_json::json!({
+                    "usage": {"inputTokens": 1000, "cachedInputTokens": 800, "outputTokens": 5},
+                }),
+                Some(model),
+            )
             .unwrap()
         };
         assert_eq!(usage("gpt-5").tokens_in, Some(200));
         assert_eq!(usage("gpt-5").cache_read, Some(800));
         assert_eq!(usage("claude-sonnet-4-5").tokens_in, Some(1000));
+    }
+
+    #[test]
+    fn claude_cache_convention_uses_root_model_when_step_has_none() {
+        // Steps without their own `response.modelId` inherit the root's
+        // model; the Anthropic (cache-exclusive) convention must follow.
+        let json = r#"{
+            "response": {"modelId": "claude-sonnet-4-6"},
+            "finishReason": "stop",
+            "steps": [{
+                "stepType": "initial",
+                "text": "hi",
+                "usage": {"inputTokens": 1000, "cachedInputTokens": 800, "outputTokens": 5}
+            }]
+        }"#;
+        let f = write_file(json);
+        let steps = load(f.path()).unwrap();
+        let s = steps.iter().find(|s| s.tokens_in.is_some()).unwrap();
+        assert_eq!(s.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(s.tokens_in, Some(1000));
+        assert_eq!(s.cache_read, Some(800));
     }
 }

@@ -4,6 +4,7 @@
 // library.
 use agx::{
     annotations, browser, corpus, debug_unknowns, diff_tui, export, format, loader, pii, slice,
+    text::printable,
     timeline::{Step, compute_session_totals, compute_tool_stats, count_from_steps},
     tui,
 };
@@ -12,6 +13,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use loader::load_session;
 use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -19,7 +21,7 @@ enum ExportFormat {
     Md,
     Html,
     Json,
-    /// OpenAI fine-tuning JSONL (one JSON object per session,
+    /// `OpenAI` fine-tuning JSONL (one JSON object per session,
     /// `{messages: [{role, content, tool_calls?, tool_call_id?}]}`).
     /// See docs/suite-conventions.md §5 for the stability contract.
     #[value(name = "trajectory-openai")]
@@ -72,7 +74,7 @@ struct Cli {
     /// Suppress cost estimates in --summary, stats overlay, and TUI status
     /// bar. Token counts are still shown. Use when working with unpriced
     /// custom models or when cost estimates are noise.
-    #[arg(long)]
+    #[arg(long, global = true)]
     no_cost: bool,
 
     /// Export the session to stdout in the given format instead of
@@ -129,7 +131,9 @@ struct Cli {
     range: Option<String>,
 
     /// Launch the TUI with the cursor pre-positioned at this 0-indexed
-    /// step. Clamps to the visible range (post-slice). Ignored in
+    /// step, numbered as in the full session (the indices `--export json`
+    /// and `--scan-pii` print). Under a slice, lands on the first visible
+    /// step at or after it; past the end, clamps to the last. Ignored in
     /// `--summary` / `--export` / `--diff`-text modes since those don't
     /// render a cursor. The public contract for sift's Timeline-jump
     /// integration per docs/suite-conventions.md §5 — sift's `t`
@@ -172,7 +176,7 @@ struct Cli {
     experimental_replay: bool,
 
     /// Phase 5.4 — allow shell-backend replays. Requires
-    /// `--experimental-replay`. When set, `R` on a Bash tool_use
+    /// `--experimental-replay`. When set, `R` on a Bash `tool_use`
     /// step spawns `/bin/sh -c "<command>"` (with per-invocation
     /// confirm). Output appends to `<session>.replay.log` as JSONL;
     /// the original session file is never modified.
@@ -239,10 +243,6 @@ struct CorpusArgs {
     #[arg(long)]
     json: bool,
 
-    /// Suppress cost estimates (mirror of the top-level --no-cost flag).
-    #[arg(long)]
-    no_cost: bool,
-
     /// Maximum directory-tree depth to walk. Default is 8, enough for
     /// every format's canonical storage layout (Claude Code's
     /// `~/.claude/projects/<encoded>/<uuid>.jsonl` sits at depth 4 from
@@ -275,7 +275,7 @@ struct CorpusArgs {
 
     /// Replace the default aggregate output with a distributional
     /// breakdown: per-session percentiles (min / p50 / p90 / p99 /
-    /// max / mean / total) for steps, tool calls, tokens_in, tokens_out;
+    /// max / mean / total) for steps, tool calls, `tokens_in`, `tokens_out`;
     /// plus branched / annotated / errored rates. Combines with
     /// `--json` for machine-readable output. Phase 6.2 spot-check
     /// for dataset prep.
@@ -384,7 +384,7 @@ fn run_doctor(args: &DoctorArgs) -> Result<()> {
         .iter()
         .filter(|v| v.is_some())
         .count();
-    println!("\nstepwise suite: {} of 3 siblings present", detected);
+    println!("\nstepwise suite: {detected} of 3 siblings present");
     Ok(())
 }
 
@@ -397,8 +397,8 @@ fn sibling_json(version: &Option<String>) -> serde_json::Value {
 
 fn print_sibling(label: &str, version: Option<&str>) {
     match version {
-        Some(v) => println!("  {:<10} ok     ({v})", label),
-        None => println!("  {:<10} missing", label),
+        Some(v) => println!("  {label:<10} ok     ({v})"),
+        None => println!("  {label:<10} missing"),
     }
 }
 
@@ -432,6 +432,10 @@ fn run_subagents(args: &SubagentsArgs) -> Result<()> {
         println!("\n  unlinked (no matching spawn call):");
         for sub in unlinked {
             print_subagent(sub, 2);
+            let me = Spawner::Subagent {
+                agent_id: sub.agent_id.clone(),
+            };
+            print_subagent_children(&tree.subagents, &me, 3);
         }
     }
     Ok(())
@@ -450,23 +454,6 @@ fn print_subagent_children(
         };
         print_subagent_children(subs, &me, depth + 1);
     }
-}
-
-/// Session files are model output and quote raw tool output, so a field can
-/// carry ESC sequences that would drive the user's terminal, or bidi
-/// overrides that reorder what is shown. Replace both with U+FFFD before
-/// printing. Newlines go too; callers print one field per line.
-fn printable(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            let bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-            if c.is_control() || bidi {
-                '\u{FFFD}'
-            } else {
-                c
-            }
-        })
-        .collect()
 }
 
 fn print_subagent(sub: &agx::subagents::Subagent, depth: usize) {
@@ -535,6 +522,10 @@ fn print_claim_check(check: &agx::claims::ClaimCheck, pad: &str) {
         (Verdict::Unverified, Some(r)) if r.passed == 0 => {
             format!("UNVERIFIED, no tests ran: {}", run.unwrap_or_default())
         }
+        (Verdict::Unverified, Some(_)) if check.later_unparsed_runs > 0 => format!(
+            "UNVERIFIED, a later test command's output couldn't be read; last readable run: {}",
+            run.unwrap_or_default()
+        ),
         (Verdict::Unverified, Some(_)) => format!(
             "UNVERIFIED, the claim covers all tests but the run was filtered: {}",
             run.unwrap_or_default()
@@ -658,17 +649,19 @@ fn print_diff(path_a: &Path, steps_a: &[Step], path_b: &Path, steps_b: &[Step]) 
         let sign = if delta >= 0 { "+" } else { "" };
         println!(
             "    {:<20} A:{:<4} B:{:<4} ({sign}{delta})",
-            name, a.use_count, b.use_count
+            printable(name),
+            a.use_count,
+            b.use_count
         );
     }
     let only_a: Vec<&String> = names_a.difference(&names_b).collect();
     let only_b: Vec<&String> = names_b.difference(&names_a).collect();
     if !only_a.is_empty() {
-        let list: Vec<&str> = only_a.iter().map(|s| s.as_str()).collect();
+        let list: Vec<String> = only_a.iter().map(|s| printable(s)).collect();
         println!("  Tools only in A: {}", list.join(", "));
     }
     if !only_b.is_empty() {
-        let list: Vec<&str> = only_b.iter().map(|s| s.as_str()).collect();
+        let list: Vec<String> = only_b.iter().map(|s| printable(s)).collect();
         println!("  Tools only in B: {}", list.join(", "));
     }
 
@@ -680,6 +673,17 @@ fn print_diff(path_a: &Path, steps_a: &[Step], path_b: &Path, steps_b: &[Step]) 
         format!("Errors: {errors_a}"),
         format!("Errors: {errors_b}")
     );
+}
+
+/// The TUIs would paint escape codes into a file or pipe.
+fn require_terminal() -> Result<()> {
+    if std::io::stdout().is_terminal() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "the TUI needs a terminal on stdout; use --summary or --export to print"
+        ))
+    }
 }
 
 /// Let a closed stdout pipe (`agx … | head`) end the process quietly, as
@@ -694,6 +698,40 @@ fn exit_quietly_on_closed_pipe() {
 }
 
 impl Cli {
+    /// Session-mode flags given alongside a subcommand, which would
+    /// otherwise be silently ignored. `--no-cost` is global and `corpus`
+    /// reads it, so it isn't listed.
+    fn session_flags_with_subcommand(&self) -> Option<&'static str> {
+        self.command.as_ref()?;
+        let given = [
+            (self.session.is_some(), "a session path"),
+            (self.summary, "--summary"),
+            (self.diff.is_some(), "--diff"),
+            (self.diff_tui, "--diff-tui"),
+            (self.live, "--live"),
+            (self.debug_unknowns, "--debug-unknowns"),
+            (self.scan_pii, "--scan-pii"),
+            (self.export.is_some(), "--export"),
+            (!self.redact.is_empty(), "--redact"),
+            (self.bench, "--bench"),
+            (self.after.is_some(), "--after"),
+            (self.before.is_some(), "--before"),
+            (self.after_step.is_some(), "--after-step"),
+            (self.before_step.is_some(), "--before-step"),
+            (self.range.is_some(), "--range"),
+            (self.jump_to.is_some(), "--jump-to"),
+            (self.notify_on_error, "--notify-on-error"),
+            (self.notify_on_claims, "--notify-on-claims"),
+            (self.notify_on_idle.is_some(), "--notify-on-idle"),
+            (self.experimental_replay, "--experimental-replay"),
+            (self.allow_shell_replay, "--allow-shell-replay"),
+        ];
+        given
+            .into_iter()
+            .find(|(set, _)| *set)
+            .map(|(_, name)| name)
+    }
+
     /// Whether this invocation only prints to stdout (no TUI).
     fn prints_only(&self) -> bool {
         match &self.command {
@@ -725,6 +763,12 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    let prints_only = cli.prints_only();
+    if let Some(flag) = cli.session_flags_with_subcommand() {
+        return Err(anyhow::anyhow!(
+            "{flag} applies to a single session and can't be used with a subcommand"
+        ));
+    }
     if cli.prints_only() {
         exit_quietly_on_closed_pipe();
     }
@@ -759,7 +803,7 @@ fn run() -> Result<()> {
             dir: args.dir,
             filters,
             json: args.json,
-            no_cost: cli.no_cost || args.no_cost,
+            no_cost: cli.no_cost,
             max_depth: args.max_depth,
             bench: args.bench,
             tui: args.tui,
@@ -772,6 +816,7 @@ fn run() -> Result<()> {
         // the interactive corpus TUI itself. The bin crate owns
         // `corpus_tui::run`; thread it through as the launcher.
         return corpus::run(&corpus_args, &|parsed, stats, no_cost| {
+            require_terminal()?;
             agx::corpus_tui::run(parsed, stats, no_cost)
         });
     }
@@ -782,7 +827,14 @@ fn run() -> Result<()> {
         return Err(anyhow::anyhow!(
             "--diff requires a session path as the first argument"
         ));
+    } else if cli.prints_only() {
+        // The picker is interactive and writes to stdout, which this mode
+        // owns.
+        return Err(anyhow::anyhow!(
+            "a session path is required with --summary, --export or --scan-pii"
+        ));
     } else {
+        require_terminal()?;
         let files = browser::discover_all();
         match browser::prompt_user_to_choose(&files)? {
             Some(p) => p,
@@ -794,6 +846,10 @@ fn run() -> Result<()> {
         let fmt = format::detect(&session_path)?;
         let report = debug_unknowns::scan(fmt, &session_path)?;
         report.print(&mut std::io::stderr())?;
+        if let Some(other) = &cli.diff {
+            let report = debug_unknowns::scan(format::detect(other)?, other)?;
+            report.print(&mut std::io::stderr())?;
+        }
     }
 
     // Bench timing wraps the whole load path so users filing perf issues
@@ -845,6 +901,13 @@ fn run() -> Result<()> {
         (steps, None)
     };
 
+    // Run without a terminal (an agent, a CI log), the --debug-unknowns
+    // report is the whole job; there's no TUI to open. Checked after the
+    // load and slice flags so bad input still fails.
+    if cli.debug_unknowns && !prints_only && !std::io::stdout().is_terminal() {
+        return Ok(());
+    }
+
     if cli.scan_pii {
         // PII scan is a non-interactive mode that takes over stdout;
         // mutually compatible with slice flags (scan operates on the
@@ -864,6 +927,7 @@ fn run() -> Result<()> {
             let fmt_a =
                 format::detect(&session_path).map_or_else(|_| "?".into(), |f| f.to_string());
             let fmt_b = format::detect(diff_path).map_or_else(|_| "?".into(), |f| f.to_string());
+            require_terminal()?;
             diff_tui::run(
                 &steps,
                 &steps_b,
@@ -939,7 +1003,7 @@ fn run() -> Result<()> {
             match totals.cost_usd {
                 Some(c) => println!("  estimated cost: ${c:.4} USD"),
                 None if totals.has_tokens() => {
-                    println!("  estimated cost: (unknown — no pricing entry for model)")
+                    println!("  estimated cost: (unknown — no pricing entry for model)");
                 }
                 None => {}
             }
@@ -993,6 +1057,7 @@ fn run() -> Result<()> {
         allow_shell: cli.allow_shell_replay,
     };
 
+    require_terminal()?;
     tui::run(
         steps,
         reload_fn.as_deref(),

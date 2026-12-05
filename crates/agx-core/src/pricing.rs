@@ -63,18 +63,40 @@ pub struct LongContextTier {
     pub cache_create_1h_per_mtoken: Option<f64>,
 }
 
-// Source pages at time of last verification (2026-10-27):
-//   Anthropic: https://platform.claude.com/docs/en/about-claude/pricing
-//   OpenAI:    https://developers.openai.com/api/docs/pricing
-//   Google:    https://ai.google.dev/gemini-api/docs/pricing
+// Source pages at time of last verification:
+//   Anthropic (2026-12-04): https://platform.claude.com/docs/en/about-claude/pricing
+//   OpenAI    (2026-10-27): https://developers.openai.com/api/docs/pricing
+//   Google    (2026-10-27): https://ai.google.dev/gemini-api/docs/pricing
 //
-// Anthropic cache columns are 5-minute cache writes. Where Anthropic only
-// publishes the standard multipliers (reads 0.1x input, 5-minute writes
-// 1.25x), the rate is derived from them. Model names are matched exactly,
-// so they must be spelled the way session files record them (Gemini uses
-// dots: `gemini-2.5-pro`).
+// Anthropic cache columns are 5-minute cache writes (1-hour writes in
+// `cache_create_1h_per_mtoken`). Cache-read multipliers are not uniform
+// across Anthropic models: Fable / Mythos 5.1 and 5.2 read at 0.025x input,
+// Opus 5.5 and Sonnet 5.5 at 0.05x, and every other model at 0.1x. Where
+// Anthropic only publishes a multiplier, the rate is derived from it. Model
+// names are matched exactly, so they must be spelled the way session files
+// record them (Gemini uses dots: `gemini-2.5-pro`).
 const PRICES: &[ModelPricing] = &[
     // --- Anthropic ---
+    ModelPricing {
+        name: "claude-fable-5-2",
+        input_per_mtoken: 8.0,
+        output_per_mtoken: 40.0,
+        cache_read_per_mtoken: Some(0.2),
+        cache_create_per_mtoken: Some(10.0),
+        cache_create_1h_per_mtoken: Some(16.0),
+        long_context: None,
+        last_verified: "2026-12-04",
+    },
+    ModelPricing {
+        name: "claude-mythos-5-2",
+        input_per_mtoken: 8.0,
+        output_per_mtoken: 40.0,
+        cache_read_per_mtoken: Some(0.2),
+        cache_create_per_mtoken: Some(10.0),
+        cache_create_1h_per_mtoken: Some(16.0),
+        long_context: None,
+        last_verified: "2026-12-04",
+    },
     ModelPricing {
         name: "claude-fable-5-1",
         input_per_mtoken: 10.0,
@@ -83,7 +105,7 @@ const PRICES: &[ModelPricing] = &[
         cache_create_per_mtoken: Some(12.5),
         cache_create_1h_per_mtoken: Some(20.0),
         long_context: None,
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
     },
     ModelPricing {
         name: "claude-mythos-5-1",
@@ -93,7 +115,7 @@ const PRICES: &[ModelPricing] = &[
         cache_create_per_mtoken: Some(12.5),
         cache_create_1h_per_mtoken: Some(20.0),
         long_context: None,
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
     },
     ModelPricing {
         name: "claude-fable-5",
@@ -103,7 +125,17 @@ const PRICES: &[ModelPricing] = &[
         cache_create_per_mtoken: Some(12.5),
         cache_create_1h_per_mtoken: Some(20.0),
         long_context: None,
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
+    },
+    ModelPricing {
+        name: "claude-mythos-5",
+        input_per_mtoken: 10.0,
+        output_per_mtoken: 50.0,
+        cache_read_per_mtoken: Some(1.0),
+        cache_create_per_mtoken: Some(12.5),
+        cache_create_1h_per_mtoken: Some(20.0),
+        long_context: None,
+        last_verified: "2026-12-04",
     },
     ModelPricing {
         name: "claude-opus-5-5",
@@ -113,7 +145,7 @@ const PRICES: &[ModelPricing] = &[
         cache_create_per_mtoken: Some(5.0),
         cache_create_1h_per_mtoken: Some(8.0),
         long_context: None,
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
     },
     ModelPricing {
         name: "claude-opus-5",
@@ -123,7 +155,7 @@ const PRICES: &[ModelPricing] = &[
         cache_create_per_mtoken: Some(6.25),
         cache_create_1h_per_mtoken: Some(10.0),
         long_context: None,
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
     },
     ModelPricing {
         name: "claude-opus-4-8",
@@ -133,7 +165,7 @@ const PRICES: &[ModelPricing] = &[
         cache_create_per_mtoken: Some(6.25),
         cache_create_1h_per_mtoken: Some(10.0),
         long_context: None,
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
     },
     ModelPricing {
         name: "claude-opus-4-7",
@@ -143,7 +175,7 @@ const PRICES: &[ModelPricing] = &[
         cache_create_per_mtoken: Some(6.25),
         cache_create_1h_per_mtoken: Some(10.0),
         long_context: None,
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
     },
     ModelPricing {
         name: "claude-opus-4-6",
@@ -153,17 +185,17 @@ const PRICES: &[ModelPricing] = &[
         cache_create_per_mtoken: Some(6.25),
         cache_create_1h_per_mtoken: Some(10.0),
         long_context: None,
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
     },
     ModelPricing {
         name: "claude-sonnet-5-5",
         input_per_mtoken: 2.0,
         output_per_mtoken: 10.0,
-        cache_read_per_mtoken: Some(0.2),
+        cache_read_per_mtoken: Some(0.1),
         cache_create_per_mtoken: Some(2.5),
         cache_create_1h_per_mtoken: Some(4.0),
         long_context: None,
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
     },
     ModelPricing {
         name: "claude-sonnet-5",
@@ -173,7 +205,7 @@ const PRICES: &[ModelPricing] = &[
         cache_create_per_mtoken: Some(2.5),
         cache_create_1h_per_mtoken: Some(4.0),
         long_context: None,
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
     },
     ModelPricing {
         name: "claude-sonnet-4-6",
@@ -183,7 +215,7 @@ const PRICES: &[ModelPricing] = &[
         cache_create_per_mtoken: Some(3.75),
         cache_create_1h_per_mtoken: Some(6.0),
         long_context: None,
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
     },
     ModelPricing {
         name: "claude-haiku-5-5",
@@ -200,7 +232,7 @@ const PRICES: &[ModelPricing] = &[
             cache_create_per_mtoken: Some(0.625),
             cache_create_1h_per_mtoken: Some(1.0),
         }),
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
     },
     ModelPricing {
         name: "claude-haiku-4-5",
@@ -210,7 +242,7 @@ const PRICES: &[ModelPricing] = &[
         cache_create_per_mtoken: Some(1.25),
         cache_create_1h_per_mtoken: Some(2.0),
         long_context: None,
-        last_verified: "2026-10-27",
+        last_verified: "2026-12-04",
     },
     // --- OpenAI (long context: >272K input tokens) ---
     ModelPricing {
@@ -701,5 +733,29 @@ mod tests {
             Some(10),
         );
         assert_eq!(capped, all_1h);
+    }
+
+    #[test]
+    fn sonnet_5_5_cache_reads_bill_at_0_05x_input() {
+        // Live pricing page (2026-12-04): $0.10 / MTok cache reads.
+        let c = cost_usd(Some("claude-sonnet-5-5"), None, None, Some(1_000_000), None).unwrap();
+        assert!((c - 0.10).abs() < 1e-9, "got {c}");
+    }
+
+    #[test]
+    fn fable_mythos_5_2_and_mythos_5_are_priced() {
+        // (model, input, output, cache_read, 5m write, 1h write) per MTok.
+        for (m, i, o, cr, cc, cc1h) in [
+            ("claude-fable-5-2", 8.0, 40.0, 0.2, 10.0, 16.0),
+            ("claude-mythos-5-2", 8.0, 40.0, 0.2, 10.0, 16.0),
+            ("claude-mythos-5", 10.0, 50.0, 1.0, 12.5, 20.0),
+        ] {
+            let p = lookup(m).unwrap_or_else(|| panic!("{m} missing"));
+            assert!(p.long_context.is_none(), "{m}");
+            let mt = Some(1_000_000);
+            let got = cost_usd_with_ttl(Some(m), mt, mt, mt, Some(2_000_000), mt).unwrap();
+            let want = i + o + cr + cc + cc1h;
+            assert!((got - want).abs() < 1e-9, "{m}: expected {want}, got {got}");
+        }
     }
 }

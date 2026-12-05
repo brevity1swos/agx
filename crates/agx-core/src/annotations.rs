@@ -67,6 +67,7 @@ fn default_version() -> u32 {
 
 impl Annotations {
     /// Fresh, empty annotations bound to the given session path.
+    #[must_use]
     pub fn new(session_path: &Path) -> Self {
         Annotations {
             version: CURRENT_VERSION,
@@ -81,16 +82,19 @@ impl Annotations {
 
     /// True when no notes are stored. Used by the export integrations
     /// to skip emitting a "notes" section and by tests.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty()
     }
 
     /// Get the note for a step index, if any.
+    #[must_use]
     pub fn get(&self, step_idx: usize) -> Option<&Note> {
         self.notes.get(&step_idx.to_string())
     }
 
     /// True when the given step index has an annotation.
+    #[must_use]
     pub fn has(&self, step_idx: usize) -> bool {
         self.notes.contains_key(&step_idx.to_string())
     }
@@ -180,6 +184,7 @@ impl Annotations {
     /// A corrupted / malformed notes file also returns empty rather
     /// than erroring, so one bad file doesn't prevent the TUI from
     /// launching. A stderr warning is emitted so users know to look.
+    #[must_use]
     pub fn load_for(session_path: &Path) -> Self {
         let file = match annotations_file_for(session_path) {
             Ok(p) => p,
@@ -323,13 +328,10 @@ pub fn agx_home_dir() -> Result<PathBuf> {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| {
-            let millis = d.as_millis();
-            u64::try_from(millis).unwrap_or(u64::MAX)
-        })
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {
+        let millis = d.as_millis();
+        u64::try_from(millis).unwrap_or(u64::MAX)
+    })
 }
 
 /// FNV-1a 64-bit. Deterministic (unlike `std::collections::hash_map::DefaultHasher`
@@ -358,7 +360,9 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_home() -> (TempDir, MutexGuard<'static, ()>) {
-        let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = TempDir::new().unwrap();
         unsafe {
             std::env::set_var("AGX_HOME", tmp.path());

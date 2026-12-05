@@ -62,6 +62,8 @@ pub struct App {
     pending: Option<PendingKey>,
     input_mode: Option<InputMode>,
     show_help: bool,
+    /// First visible line of the help overlay, which can outgrow the screen.
+    help_scroll: u16,
     status_msg: Option<String>,
     list_area: Option<Rect>,
     conversation_indices: Vec<usize>,
@@ -105,6 +107,7 @@ pub struct App {
 }
 
 impl App {
+    #[must_use]
     pub fn new(steps: Vec<Step>, no_cost: bool) -> Self {
         let mut list_state = ListState::default();
         if !steps.is_empty() {
@@ -131,6 +134,7 @@ impl App {
             pending: None,
             input_mode: None,
             show_help: false,
+            help_scroll: 0,
             status_msg: None,
             list_area: None,
             conversation_indices,
@@ -317,6 +321,13 @@ impl App {
             return;
         };
         self.show_annotations = false;
+        if orig_idx >= self.steps.len() {
+            self.status_msg = Some(format!(
+                "annotation on step {} points past the end of this session",
+                orig_idx + 1
+            ));
+            return;
+        }
         match self.filtered_view.iter().position(|&i| i == orig_idx) {
             Some(view_idx) => {
                 self.list_state.select(Some(view_idx));
@@ -581,17 +592,22 @@ impl App {
     /// so the `--jump-to` CLI flag (sift Timeline-jump integration)
     /// can be tested headlessly without stepping through the TUI event
     /// loop.
+    ///
+    /// `n` is an original (unsliced) step index, the same numbering as
+    /// `--export json` and `--scan-pii`; under a slice it maps to the first
+    /// visible step at or after it.
     pub(crate) fn apply_initial_step(&mut self, n: usize) {
         if self.filtered_view.is_empty() {
             return;
         }
-        let max = self.filtered_view.len() - 1;
-        let target = n.min(max);
-        self.list_state.select(Some(target));
+        let original = |i: usize| self.index_map.as_ref().map_or(i, |m| m[i]);
+        let row = self.filtered_view.iter().position(|&i| original(i) >= n);
+        let last = self.filtered_view.len() - 1;
+        self.list_state.select(Some(row.unwrap_or(last)));
         self.sync_conversation_cursor();
-        if n > max {
+        if row.is_none() {
             self.status_msg = Some(format!(
-                "--jump-to {n} out of range (session has {} steps); clamped to last",
+                "--jump-to {n} out of range ({} steps visible); clamped to last",
                 self.filtered_view.len()
             ));
         }
@@ -652,8 +668,7 @@ impl App {
             .position(|s| s.timestamp_ms.is_some_and(|ts| ts >= target))
         else {
             self.status_msg = Some(format!(
-                "no step at-or-after +{}ms from session start",
-                offset_ms
+                "no step at-or-after +{offset_ms}ms from session start"
             ));
             return;
         };
@@ -749,7 +764,7 @@ impl App {
     }
 
     /// Dispatch a `//query` semantic search. Converts the embedder's
-    /// original-index results into filtered_view positions so the
+    /// original-index results into `filtered_view` positions so the
     /// existing highlight + jump paths work without modification.
     /// When the feature is off, surfaces the rebuild hint and leaves
     /// any active string-match search state untouched.
@@ -1689,12 +1704,16 @@ fn run_loop(
                     .saturating_add(2);
                 let help_area = centered_rect(HELP_POPUP_WIDTH, help_height, f.area());
 
-                let help_widget = Paragraph::new(help_lines).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" help ")
-                        .border_style(Style::default().fg(Color::White)),
-                );
+                let max_scroll = u16::try_from(help_lines.len()).unwrap_or(u16::MAX);
+                let help_widget = Paragraph::new(help_lines)
+                    .wrap(Wrap { trim: false })
+                    .scroll((app.help_scroll.min(max_scroll), 0))
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(" help · j/k scroll ")
+                            .border_style(Style::default().fg(Color::White)),
+                    );
 
                 f.render_widget(Clear, help_area);
                 f.render_widget(help_widget, help_area);
@@ -1730,7 +1749,7 @@ fn run_loop(
                     if !app.no_cost {
                         match app.session_totals.cost_usd {
                             Some(c) => {
-                                lines.push(Line::from(format!("Estimated cost: ${c:.4} USD")))
+                                lines.push(Line::from(format!("Estimated cost: ${c:.4} USD")));
                             }
                             None => lines.push(Line::from(Span::styled(
                                 "Estimated cost: (no pricing entry for model)",
@@ -1806,9 +1825,7 @@ fn run_loop(
                     .map(|(idx, note)| {
                         let label = app
                             .steps
-                            .get(idx)
-                            .map(|s| s.label.clone())
-                            .unwrap_or_else(|| "(missing step)".into());
+                            .get(idx).map_or_else(|| "(missing step)".into(), |s| s.label.clone());
                         (idx, label, note.text.clone())
                     })
                     .collect();
@@ -1879,9 +1896,7 @@ fn run_loop(
                         .map(|&orig_idx| {
                             let label = app
                                 .steps
-                                .get(orig_idx)
-                                .map(|s| truncate(&s.label, 60))
-                                .unwrap_or_else(|| "(missing step)".into());
+                                .get(orig_idx).map_or_else(|| "(missing step)".into(), |s| truncate(&s.label, 60));
                             ListItem::new(Line::from(vec![
                                 Span::styled(
                                     format!("step {:>4}  ", orig_idx + 1),
@@ -1958,9 +1973,21 @@ fn run_loop(
         if let Event::Key(key) = ev
             && key.kind == KeyEventKind::Press
         {
-            // Help overlay: any key dismisses.
+            // Help overlay: j/k scroll it (it can be taller than the
+            // terminal); any other key dismisses.
             if app.show_help {
-                app.show_help = false;
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        app.help_scroll = app.help_scroll.saturating_add(1);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        app.help_scroll = app.help_scroll.saturating_sub(1);
+                    }
+                    _ => {
+                        app.show_help = false;
+                        app.help_scroll = 0;
+                    }
+                }
                 continue;
             }
 
@@ -2035,6 +2062,16 @@ fn run_loop(
                             buf.pop();
                         }
                     }
+                    // Ctrl+C abandons the prompt like Esc; other
+                    // Ctrl/Alt chords are not text.
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.input_mode = None;
+                        app.status_msg = None;
+                    }
+                    KeyCode::Char(_)
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {}
                     KeyCode::Char(c) => {
                         if let Some(
                             InputMode::Command(buf)
@@ -2082,6 +2119,7 @@ fn run_loop(
 
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => break,
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                 KeyCode::Char('?') | KeyCode::F(1) => {
                     app.clear_count();
                     app.toggle_help();
@@ -2136,8 +2174,15 @@ fn run_loop(
                 }
                 KeyCode::Char('y') if pending_replay.is_some() => {
                     let (step_idx, input) = pending_replay.take().expect("checked");
-                    app.status_msg = Some(format!("running replay for step {}…", step_idx + 1));
-                    match crate::replay::execute_shell(&input) {
+                    let result = crate::replay::execute_shell(&input);
+                    // Keys pressed while the command ran were meant for
+                    // a UI that couldn't respond; replaying them now
+                    // (an Esc "to cancel" would quit) is worse than
+                    // dropping them.
+                    while event::poll(Duration::ZERO)? {
+                        let _ = event::read()?;
+                    }
+                    match result {
                         Ok(output) => {
                             let exit = output.exit_code.map_or("signal".into(), |c| c.to_string());
                             // Best-effort log. A write failure
@@ -2959,6 +3004,33 @@ mod tests {
     }
 
     #[test]
+    fn jump_to_uses_original_step_numbers_under_a_slice() {
+        // A slice starting at original step 2: view row 0 is step 2.
+        let steps: Vec<_> = sample_steps().into_iter().skip(2).collect();
+        let mut app = App::new(steps, false);
+        app.index_map = Some((2..2 + app.steps.len()).collect());
+        app.apply_initial_step(4);
+        assert_eq!(app.list_state.selected(), Some(2), "step 4 is view row 2");
+        assert!(app.status_msg.is_none());
+        app.apply_initial_step(0);
+        assert_eq!(
+            app.list_state.selected(),
+            Some(0),
+            "before the slice: first row"
+        );
+    }
+
+    #[test]
+    fn annotation_past_the_end_is_reported_not_called_filtered() {
+        let mut app = App::new(sample_steps(), false);
+        app.annotations.set(99, "stale");
+        app.toggle_annotations_list();
+        app.jump_to_selected_annotation();
+        let msg = app.status_msg.as_deref().unwrap_or("");
+        assert!(msg.contains("past the end"), "got: {msg}");
+    }
+
+    #[test]
     fn jump_to_selected_annotation_moves_main_cursor_and_closes_overlay() {
         let mut app = App::new(sample_steps(), false);
         app.annotations.set(3, "revisit this tool call");
@@ -3101,8 +3173,8 @@ mod tests {
         // Filter to just tool-use rows (there are 2 in sample_steps).
         app.apply_filter("[tool]");
         assert_eq!(app.filtered_view.len(), 2);
-        // Out-of-range relative to filter → clamps to last filtered row.
-        app.apply_initial_step(5);
+        // Past the last filtered row → clamps to it.
+        app.apply_initial_step(999);
         assert_eq!(app.list_state.selected(), Some(1));
         let msg = app.status_msg.as_deref().unwrap_or("");
         assert!(

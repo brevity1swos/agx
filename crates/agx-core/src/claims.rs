@@ -6,19 +6,22 @@
 //! summary lines out of tool results, and compares the two:
 //!
 //! - **contradicted** — the last run had failures.
-//! - **stale** — files were edited (Write / Edit / MultiEdit /
-//!   NotebookEdit) after the last run, so it doesn't cover the final code.
+//! - **stale** — files were edited (Write / Edit / `MultiEdit` /
+//!   `NotebookEdit`) after the last run, so it doesn't cover the final code.
 //! - **unverified** — no parseable test run in the transcript, a last
-//!   run that executed no tests (a filter that matched nothing), or a
-//!   filtered last run behind a claim about all tests.
+//!   run that executed no tests (a filter that matched nothing), a later
+//!   test command whose output can't be read (cut off, or an unknown
+//!   runner), or a filtered last run behind a claim about all tests.
 //! - **supported** — the last run passed and nothing was edited after it.
 //!
 //! Only the exit summary is trusted, never `is_error`: piping a test
 //! command through `tail` hides its exit code, so a failing run is often
 //! recorded as a successful tool call. Recognized summaries: cargo
-//! (`test result:`), pytest (`=== N passed … ===`), jest (`Tests: …`),
-//! vitest (`Tests  … (N)`). Edits made through Bash (`sed -i`, heredocs)
-//! are not detected.
+//! (`test result:`, plus test binaries that crashed before printing one),
+//! cargo-nextest (`Summary [ … ] N tests run: …`), pytest
+//! (`=== N passed … ===` and the unbanded `-q` form `N passed in 0.10s`),
+//! jest (`Tests: …`), vitest (`Tests  … (N)`). Edits made through Bash
+//! (`sed -i`, heredocs) are not detected.
 
 use crate::timeline::{Step, StepKind};
 use serde::Serialize;
@@ -70,6 +73,7 @@ pub enum Verdict {
 
 impl Verdict {
     /// The verdict as it appears in `--json` output.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Supported => "supported",
@@ -98,6 +102,7 @@ pub struct ClaimCheck {
 
 /// Check `report` against `steps`. `None` when the report makes no
 /// "tests pass" claim.
+#[must_use]
 pub fn check(report: &str, steps: &[Step]) -> Option<ClaimCheck> {
     let claim = find_pass_claim(report)?;
     let claimed_count = claimed_count(&claim);
@@ -168,6 +173,9 @@ pub fn check(report: &str, steps: &[Step]) -> Option<ClaimCheck> {
         Some(run) if run.failed > 0 => Verdict::Contradicted,
         // "0 passed; 0 failed" passes vacuously, e.g. a filter with a typo.
         Some(run) if run.passed == 0 => Verdict::Unverified,
+        // A later test command whose output couldn't be read (cut off,
+        // crashed without stderr, an unknown runner) may have failed.
+        Some(_) if later_unparsed_runs > 0 => Verdict::Unverified,
         Some(_) if edits_after_run > 0 => Verdict::Stale,
         Some(run) if run.filter.is_some() && claims_all_tests(&claim) => Verdict::Unverified,
         Some(_) => Verdict::Supported,
@@ -219,7 +227,7 @@ fn test_filter(input: &str) -> Option<String> {
             "pytest" => flag_value(&args, &["-k"]).or_else(|| {
                 args.iter()
                     .find(|a| a.contains("::"))
-                    .map(|a| a.to_string())
+                    .map(std::string::ToString::to_string)
             }),
             "go test" => flag_value(&args, &["-run", "--run"]),
             _ => flag_value(&args, &["-t", "--testNamePattern"]),
@@ -256,6 +264,22 @@ fn runner_invocations(command: &str) -> Vec<(&'static str, Vec<&str>)> {
                     continue;
                 }
                 args.push(word);
+            }
+            // Flags that build, list or explain without running a test.
+            const RUNS_NOTHING: &[&str] = &[
+                "--no-run",
+                "--list",
+                "--list-tests",
+                "--listTests",
+                "--collect-only",
+                "--co",
+                "--help",
+                "-h",
+                "--version",
+                "-V",
+            ];
+            if args.iter().any(|a| RUNS_NOTHING.contains(a)) {
+                return None;
             }
             Some((*runner, args))
         })
@@ -298,6 +322,7 @@ fn cargo_filter(runner: &str, args: &[&str]) -> Option<String> {
         "--jobs",
         "--target",
         "--target-dir",
+        "-P",
         "--profile",
         "--cargo-profile",
         "--color",
@@ -331,7 +356,7 @@ fn flag_value(args: &[&str], flags: &[&str]) -> Option<String> {
     args.iter().enumerate().find_map(|(i, arg)| {
         flags.iter().find_map(|flag| {
             if arg == flag {
-                args.get(i + 1).map(|v| v.to_string())
+                args.get(i + 1).map(std::string::ToString::to_string)
             } else {
                 arg.strip_prefix(flag)
                     .and_then(|rest| rest.strip_prefix('='))
@@ -354,13 +379,50 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 
 /// Whether the sentence mentions failures or skips other than to rule them
 /// out: "2 failed" does, "0 failed" and "without any failures" don't.
+/// "Fixed the 2 failing tests" reports a repair, not a failure; "after the
+/// fix, 2 tests fail" still mentions one.
 fn mentions_failures(lower: &str) -> bool {
     let words: Vec<&str> = words(lower).collect();
+    let offset = |w: &str| w.as_ptr() as usize - lower.as_ptr() as usize;
     words.iter().enumerate().any(|(i, w)| {
-        (w.starts_with("fail") || w.starts_with("skip"))
-            && !words[i.saturating_sub(2)..i]
-                .iter()
-                .any(|prev| ["0", "no", "zero", "without"].contains(prev))
+        let ruled_out = words[i.saturating_sub(2)..i]
+            .iter()
+            .any(|prev| ["0", "no", "zero", "without"].contains(prev));
+        // "Fixed the 2 failing tests", "fixed both failing tests", "fixed
+        // the test failure": a completed repair whose object is the
+        // failure. Not an attempt ("tried to fix", "couldn't fix"), not a
+        // cause ("the fix made tests fail"), not across punctuation ("after
+        // the fix, 2 tests fail").
+        const OBJECT_WORDS: &[&str] = &[
+            "the",
+            "a",
+            "an",
+            "all",
+            "both",
+            "remaining",
+            "previously",
+            "flaky",
+            "test",
+            "tests",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+        ];
+        const NOT_DONE: &[&str] = &[
+            "to", "not", "t", "unable", "tried", "try", "trying", "needs", "need", "will",
+            "cannot", "can",
+        ];
+        let repaired = (i.saturating_sub(3)..i).any(|j| {
+            ["fixed", "fixes", "fixing"].contains(&words[j])
+                && !(j > 0 && NOT_DONE.contains(&words[j - 1]))
+                && words[j + 1..i]
+                    .iter()
+                    .all(|m| OBJECT_WORDS.contains(m) || m.bytes().all(|c| c.is_ascii_digit()))
+                && !lower[offset(words[j])..offset(w)].contains([',', ';', '.', ':'])
+        });
+        (w.starts_with("fail") || w.starts_with("skip")) && !ruled_out && !repaired
     })
 }
 
@@ -396,33 +458,67 @@ fn is_code_edit(step: &Step) -> bool {
 
 /// First sentence that pairs a test word with a pass word and carries no
 /// disqualifier. "I wrote the test first and saw it fail" is not a pass
-/// claim; "`cargo test` (17 tests) all pass" is. Disqualifiers cover
-/// negation ("no tests exist") and "passed to" in the sense of handing an
-/// argument over.
+/// claim; "`cargo test` (17 tests) all pass" is.
+///
+/// Negation ("no tests exist", "don't pass", "never") disqualifies only
+/// between the last `;` before the last pass word and that word, so "all
+/// tests pass and the parser never panics" and "no new tests; existing
+/// tests pass" stay claims while "lint clean, no tests exist, and the
+/// build passes" doesn't become one. Mentioned failures, "except" as a
+/// whole word (not "exception"), and "passed to" in the sense of handing
+/// an argument over disqualify anywhere in the sentence, so "tests pass;
+/// 2 fail on Windows" is no claim.
+///
+/// Hedges ("should pass", "haven't run them") are deliberately not
+/// disqualifiers: the verdict comes from the transcript's test runs, so a
+/// hedged claim still checks out correctly (no run is "unverified", a
+/// failing one "contradicted"), while every missed claim is a check that
+/// never happens.
 fn find_pass_claim(report: &str) -> Option<String> {
     const TEST_WORDS: &[&str] = &[
         "test", "tests", "suite", "suites", "pytest", "nextest", "vitest", "jest",
     ];
     const PASS_WORDS: &[&str] = &["pass", "passes", "passed", "passing", "green"];
-    const DISQUALIFIERS: &[&str] = &[
-        "not ",
-        "n't",
-        "never",
-        "unable",
-        "except",
-        "no test",
-        "pass to ",
-        "passes to ",
-        "passed to ",
-        "passing to ",
+    const NEGATIONS: &[&str] = &["not", "never", "unable", "cannot"];
+    const NEGATION_PHRASES: &[&str] = &["n't", "no test"];
+    const EXCEPTIONS: &[&str] = &["except", "excepting"];
+    const HANDED_OVER: &[&str] = &["pass to ", "passes to ", "passed to ", "passing to "];
+    let claims: Vec<String> = sentences(report)
+        .filter_map(|s| {
+            let lower = s.to_lowercase();
+            let has = |text: &str, list: &[&str]| words(text).any(|w| list.contains(&w));
+            let last_pass_end = words(&lower)
+                .filter(|w| PASS_WORDS.contains(w))
+                .last()
+                .map(|w| w.as_ptr() as usize - lower.as_ptr() as usize + w.len())?;
+            let before = &lower[..last_pass_end];
+            let before = before.rsplit(';').next().unwrap_or(before);
+            let negated =
+                has(before, NEGATIONS) || NEGATION_PHRASES.iter().any(|d| before.contains(d));
+            let disqualified = negated
+                || mentions_failures(&lower)
+                || has(&lower, EXCEPTIONS)
+                || HANDED_OVER.iter().any(|d| lower.contains(d));
+            (has(&lower, TEST_WORDS) && !disqualified).then(|| s.trim().to_string())
+        })
+        .collect();
+    // A hedged sentence ("the new test should pass now") is still a claim,
+    // but a plain one later in the report says more about what was run.
+    const HEDGES: &[&str] = &[
+        "should",
+        "would",
+        "might",
+        "may",
+        "could",
+        "hopefully",
+        "probably",
     ];
-    sentences(report).find_map(|s| {
-        let lower = s.to_lowercase();
-        let has = |list: &[&str]| words(&lower).any(|w| list.contains(&w));
-        let disqualified =
-            mentions_failures(&lower) || DISQUALIFIERS.iter().any(|d| lower.contains(d));
-        (has(TEST_WORDS) && has(PASS_WORDS) && !disqualified).then(|| s.trim().to_string())
-    })
+    let hedged = |c: &String| words(&c.to_lowercase()).any(|w| HEDGES.contains(&w));
+    claims
+        .iter()
+        .find(|c| !hedged(c))
+        .or_else(|| claims.first())
+        .cloned()
 }
 
 /// Split on line breaks and on ". " so "(17 tests) all pass. For each fix"
@@ -475,28 +571,59 @@ fn split_result_detail(detail: &str) -> (&str, String) {
 /// that failed to load only on their own lines, so those count as failures
 /// when no individual test failed. A leading count from
 /// `| sort | uniq -c` ("   3 test result: ok. 0 passed…") multiplies.
+///
+/// A cargo test binary that crashes (stack overflow, SIGABRT) prints no
+/// `test result:` line and cargo stops there, so the lines that were
+/// printed all pass. The crash shows as `error: test failed` /
+/// `process didn't exit successfully`, or as a `running N tests` header
+/// with no result line plus a crash message (stack overflow, signal);
+/// either counts as one failure. A header with no result and no crash
+/// message is output cut short (`| head`), so nothing can be said.
 fn parse_summary(output: &str) -> Option<(u64, u64)> {
     let mut found = false;
     let mut found_js = false;
     let mut failed_files = 0;
     let (mut passed, mut failed) = (0, 0);
+    let (mut cargo_headers, mut cargo_results) = (0u64, 0u64);
+    let mut cargo_error = false;
     for line in output.lines() {
         let line = line.trim();
+        if let Some(times) = cargo_running_header(line) {
+            cargo_headers += times;
+        }
+        // "error: test failed, to rerun pass `--lib`"; with --no-fail-fast,
+        // "error: 2 targets failed:".
+        cargo_error |= line.starts_with("error: test failed")
+            || (line.starts_with("error: ")
+                && (line.ends_with(" target failed:") || line.ends_with(" targets failed:")));
+        if let Some(rest) = line
+            .strip_prefix("error: ")
+            .unwrap_or(line)
+            .strip_prefix("process didn't exit successfully")
+        {
+            // Test binaries live in target/<profile>/deps/; a failed
+            // `cargo run` names target/<profile>/<bin> and is no test run.
+            cargo_error |= rest.contains("/deps/") || rest.contains("\\deps\\");
+        }
         let cargo = line.split_once("test result: ").and_then(|(prefix, rest)| {
             let times = match prefix.trim() {
                 "" => 1,
                 n => n.parse::<u64>().ok()?,
             };
+            cargo_results += times;
             let (p, f) = count_pairs(rest);
             Some((p * times, f * times))
         });
         let counts = cargo
+            .or_else(|| nextest_summary(line))
             // pytest: "===== 2 failed, 10 passed in 1.23s ====="
             .or_else(|| {
                 (line.starts_with('=') && line.contains(" in "))
                     .then(|| count_pairs(line))
                     .filter(|(p, f)| p + f > 0)
             })
+            // pytest -q: "1 failed, 4 passed in 0.05s"
+            .or_else(|| pytest_quiet_summary(line))
             // jest: "Tests:       1 failed, 10 passed, 11 total"
             // vitest: "Tests  1 failed | 9 passed (10)"
             .or_else(|| {
@@ -524,7 +651,99 @@ fn parse_summary(output: &str) -> Option<(u64, u64)> {
     if found_js && failed == 0 {
         failed = failed_files;
     }
+    let unmatched_header = cargo_headers > cargo_results;
+    let crash_message = [
+        "has overflowed its stack",
+        "fatal runtime error",
+        "(signal: ",
+        "SIGABRT",
+        "SIGSEGV",
+    ]
+    .iter()
+    .any(|m| output.contains(m));
+    // Cut-off output says nothing about the rest, but a failure already
+    // printed still stands.
+    let failure_seen = failed > 0 || output.lines().any(|l| l.trim_end().ends_with("... FAILED"));
+    if unmatched_header && !cargo_error && !crash_message && !failure_seen {
+        return None;
+    }
+    if cargo_error || unmatched_header {
+        found = true;
+        failed = failed.max(1);
+    }
     found.then_some((passed, failed))
+}
+
+/// The multiplier on a cargo `running N tests` header line (1, or the
+/// `uniq -c` count before it), or `None` when the line isn't one.
+fn cargo_running_header(line: &str) -> Option<u64> {
+    let (prefix, rest) = line.split_once("running ")?;
+    let times = match prefix.trim() {
+        "" => 1,
+        n => n.parse::<u64>().ok()?,
+    };
+    let mut words = rest.split_whitespace();
+    words.next()?.parse::<u64>().ok()?;
+    matches!(words.next(), Some("test" | "tests"))
+        .then_some(times)
+        .filter(|_| words.next().is_none())
+}
+
+/// cargo-nextest: "     Summary [   1.234s] 120 tests run: 118 passed,
+/// 2 failed, 0 skipped". Timed-out tests count as failures.
+fn nextest_summary(line: &str) -> Option<(u64, u64)> {
+    let rest = line.strip_prefix("Summary [")?;
+    let (_, counts) = rest
+        .split_once("tests run:")
+        .or_else(|| rest.split_once("test run:"))?;
+    let (passed, mut failed) = count_pairs(counts);
+    let words: Vec<&str> = counts
+        .split(|c: char| c.is_whitespace() || ",;|()".contains(c))
+        .filter(|w| !w.is_empty())
+        .collect();
+    for pair in words.windows(2) {
+        if pair[1] == "timed"
+            && let Ok(n) = pair[0].parse::<u64>()
+        {
+            failed += n;
+        }
+    }
+    Some((passed, failed))
+}
+
+/// pytest `-q` / `--tb=no` summary without the `=` banding: "1 failed,
+/// 4 passed in 0.05s", "5 passed, 1 warning in 0.10s (0:00:01)". Every
+/// comma-separated item must be `<n> <outcome>` and the line must end in a
+/// duration, so prose like "3 passed in review" doesn't match.
+fn pytest_quiet_summary(line: &str) -> Option<(u64, u64)> {
+    const OUTCOMES: &[&str] = &[
+        "passed",
+        "failed",
+        "skipped",
+        "error",
+        "errors",
+        "xfailed",
+        "xpassed",
+        "warning",
+        "warnings",
+        "deselected",
+        "rerun",
+    ];
+    let (counts, duration) = line.rsplit_once(" in ")?;
+    let duration = duration
+        .split_once(" (")
+        .map_or(duration, |(d, _)| d)
+        .strip_suffix('s')?;
+    duration.parse::<f64>().ok()?;
+    let all_items = counts.split(", ").all(|item| {
+        let mut words = item.split_whitespace();
+        let count = words.next().and_then(|n| n.parse::<u64>().ok());
+        count.is_some()
+            && words.next().is_some_and(|w| OUTCOMES.contains(&w))
+            && words.next().is_none()
+    });
+    let (passed, failed) = count_pairs(counts);
+    (all_items && passed + failed > 0).then_some((passed, failed))
 }
 
 /// Whether a line holds a runner count ("10 passed"), as opposed to prose
@@ -884,5 +1103,349 @@ mod tests {
         let edit = tool_use_step("e", "Edit", r#"{"file_path": "a.rs"}"#);
         let steps = [run, edit, result];
         assert_eq!(verdict("All tests pass.", &steps), Some(Verdict::Stale));
+    }
+
+    /// `cargo test 2>&1` where the second test binary overflows its stack:
+    /// cargo prints no `test result:` for it and stops.
+    const CARGO_CRASH: &str = "\
+     Running unittests src/lib.rs (target/debug/deps/agx_core-1a2b3c4d5e6f7a8b)
+
+running 10 tests
+test a ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/cli.rs (target/debug/deps/cli-0f1e2d3c4b5a6978)
+
+running 5 tests
+test deep_nesting ...
+thread 'deep_nesting' has overflowed its stack
+fatal runtime error: stack overflow
+error: test failed, to rerun pass `--test cli`
+
+Caused by:
+  process didn't exit successfully: `/repo/target/debug/deps/cli-0f1e2d3c4b5a6978` (signal: 6, SIGABRT: process abort signal)
+";
+
+    #[test]
+    fn truncated_cargo_output_is_unverified_not_a_crash() {
+        let out = "running 120 tests\ntest a ... ok\ntest b ... ok\n";
+        assert_eq!(parse_summary(out), None);
+        let steps = bash("t", "cargo test 2>&1 | head -8", out);
+        assert_eq!(
+            verdict("All 120 tests pass.", &steps),
+            Some(Verdict::Unverified)
+        );
+    }
+
+    /// Every report phrasing raised across the review rounds, pinned so a
+    /// heuristic tweak can't trade one of them for another unnoticed.
+    #[test]
+    fn claim_phrasing_regression_table() {
+        let pass = "running 42 tests\ntest result: ok. 42 passed; 0 failed; 0 ignored\n";
+        let fail = "running 42 tests\ntest result: FAILED. 41 passed; 1 failed; 0 ignored\n";
+        let passing = bash("p", "cargo test", pass);
+        let failing = bash("f", "cargo test", fail);
+        let claims = [
+            "All 42 tests pass.",
+            "Tests pass (cargo test, 17 passed).",
+            "Ran pytest: all green.",
+            "I may have over-engineered X; tests pass.",
+            "I may have over-engineered X, but all tests pass.",
+            "Could you review? Tests pass.",
+            "The parser now returns the expected tokens and all 42 tests pass.",
+            "Refactored code that could panic and all 42 tests pass.",
+            "This should be ready: all 42 tests pass.",
+            "Added tests for the previously untested parser; all 42 tests pass.",
+            "Fixed the test failure; all 42 tests pass.",
+            "Fixed both failing tests; all 42 tests pass.",
+            "Fixed the two failing tests and all 42 tests pass.",
+            "Fixed the previously failing test, all 42 tests pass.",
+            "Fixed the 2 failing tests; all 5 tests pass now.",
+            "Fixed the parser. All 5 tests pass, no tests skipped.",
+            "Handled the error, including the exception path; tests pass.",
+            "All 5 tests pass and the parser never panics on empty input.",
+        ];
+        for report in claims {
+            assert_eq!(
+                verdict(report, &passing),
+                Some(Verdict::Supported),
+                "{report}"
+            );
+            assert_eq!(
+                verdict(report, &failing),
+                Some(Verdict::Contradicted),
+                "{report}"
+            );
+        }
+        let not_claims = [
+            "After the fix, 2 tests fail but the rest pass.",
+            "All tests pass after the fix; 2 fail on Windows.",
+            "Tried to fix the flaky failing test; the other 41 tests pass.",
+            "I could not fix the intermittently failing test; all other tests pass.",
+            "The fix made tests fail on Windows; the rest pass.",
+            "The tests don't pass yet.",
+            "Not all tests pass.",
+            "All tests pass except one.",
+        ];
+        for report in not_claims {
+            assert_eq!(verdict(report, &failing), None, "{report}");
+        }
+        // Commands that build, list or explain don't override a passing run.
+        for (cmd, out) in [
+            (
+                "cargo test --no-run",
+                "Finished `test` profile\n  Executable unittests\n",
+            ),
+            ("pytest --collect-only -q", "42 tests collected in 0.02s\n"),
+            ("npm test -- --help", "Usage: jest [--config]\n"),
+            ("cargo test -- --list", "a: test\nb: test\n"),
+        ] {
+            let steps = [passing.clone(), bash("x", cmd, out)].concat();
+            assert_eq!(
+                verdict("All 42 tests pass.", &steps),
+                Some(Verdict::Supported),
+                "{cmd}"
+            );
+        }
+        // A plain claim later in the report wins over an earlier hedged one.
+        let filtered = bash(
+            "n",
+            "cargo test new_case",
+            "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 41 filtered out\n",
+        );
+        assert_eq!(
+            verdict(
+                "The new_case test should pass now. All 42 tests pass.",
+                &filtered
+            ),
+            Some(Verdict::Unverified)
+        );
+    }
+
+    #[test]
+    fn live_failures_disqualify_but_repairs_and_hedges_do_not() {
+        for report in [
+            "After the fix, 2 tests fail but the rest pass.",
+            "All tests pass after the fix; 2 fail on Windows.",
+            "Fixed one, but 2 tests still fail; the rest pass.",
+        ] {
+            assert_eq!(find_pass_claim(report), None, "{report}");
+        }
+        for report in [
+            "Fixed the 2 failing tests; all 5 tests pass now.",
+            "Fixed the test failure; all 42 tests pass.",
+            "Fixed both failing tests; all 42 tests pass.",
+            "Fixed the previously failing test, all 42 tests pass.",
+            "Could you review? Tests pass.",
+            "I may have over-engineered X, but all tests pass.",
+            "The parser now returns the expected tokens and all 42 tests pass.",
+            "Added tests for the previously untested parser; all 42 tests pass.",
+            // A hedge is still a claim; the runs decide the verdict.
+            "The tests should pass, but I haven't run them.",
+        ] {
+            assert!(find_pass_claim(report).is_some(), "{report}");
+        }
+        assert_eq!(
+            verdict("The tests should pass, but I haven't run them.", &[]),
+            Some(Verdict::Unverified)
+        );
+    }
+
+    #[test]
+    fn a_later_unreadable_run_makes_an_earlier_pass_unverified() {
+        let ok = "running 42 tests\ntest result: ok. 42 passed; 0 failed; 0 ignored\n";
+        let cut = "running 5 tests\ntest x ... ok\n";
+        let steps: Vec<Step> = [
+            bash("a", "cargo test", ok),
+            bash("b", "cargo test 2>&1 | head -3", cut),
+        ]
+        .concat();
+        assert_eq!(
+            verdict("All tests pass.", &steps),
+            Some(Verdict::Unverified)
+        );
+        // A failure printed before the cut still counts.
+        let failed = "running 30 tests\ntest result: FAILED. 28 passed; 2 failed; 0 ignored\n\nrunning 12 tests\ntest x ... ok\n";
+        let steps: Vec<Step> = [
+            bash("a", "cargo test", ok),
+            bash("b", "cargo test --no-fail-fast 2>&1 | head -12", failed),
+        ]
+        .concat();
+        assert_eq!(
+            verdict("All tests pass.", &steps),
+            Some(Verdict::Contradicted)
+        );
+        let failing_line = "running 12 tests\ntest x ... ok\ntest y ... FAILED\n";
+        assert_eq!(parse_summary(failing_line), Some((0, 1)));
+    }
+
+    #[test]
+    fn crashed_cargo_test_binary_contradicts() {
+        assert_eq!(parse_summary(CARGO_CRASH), Some((10, 1)));
+        let steps = bash("t", "cargo test 2>&1", CARGO_CRASH);
+        assert_eq!(
+            verdict("All tests pass.", &steps),
+            Some(Verdict::Contradicted)
+        );
+        // Without stderr, only the unmatched `running 5 tests` header is
+        // left, which is indistinguishable from output cut by `| head`.
+        let stdout_only: String = CARGO_CRASH
+            .lines()
+            .take_while(|l| !l.starts_with("thread"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(parse_summary(&stdout_only), None);
+        // A crash in the first binary leaves no `test result:` line at all;
+        // the earlier passing run must not stand in for it.
+        let first_crash = "running 5 tests\ntest x ... \nthread 'x' has overflowed its stack\nfatal runtime error: stack overflow\nerror: test failed, to rerun pass `--lib`\n";
+        let steps: Vec<Step> = [
+            bash("a", "cargo test", CARGO_OK),
+            bash("b", "cargo test 2>&1", first_crash),
+        ]
+        .concat();
+        assert_eq!(
+            verdict("All tests pass.", &steps),
+            Some(Verdict::Contradicted)
+        );
+        // --no-fail-fast reports the crashed target at the end.
+        let no_fail_fast = "running 5 tests\ntest result: ok. 5 passed; 0 failed\nrunning 3 tests\nerror: 1 target failed:\n    `--test cli`\n";
+        assert_eq!(parse_summary(no_fail_fast), Some((5, 1)));
+    }
+
+    #[test]
+    fn balanced_cargo_output_and_cargo_run_failures_are_not_crashes() {
+        let ok = "running 3 tests\ntest result: ok. 3 passed; 0 failed\n   Doc-tests x\n\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed\n";
+        assert_eq!(parse_summary(ok), Some((3, 0)));
+        // `| tail` keeps result lines but drops headers.
+        assert_eq!(
+            parse_summary(CARGO_OK.lines().nth(1).unwrap()),
+            Some((17, 0))
+        );
+        // `cargo run` failing after a passing `cargo test` is not a test crash.
+        let run_fail = format!(
+            "{CARGO_OK}error: process didn't exit successfully: `target/debug/agx foo` (exit status: 1)\n"
+        );
+        assert_eq!(parse_summary(&run_fail), Some((17, 0)));
+        assert_eq!(
+            parse_summary("error: process didn't exit successfully: `target/debug/agx`"),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_pytest_quiet_summaries() {
+        assert_eq!(parse_summary("1 failed, 4 passed in 0.05s"), Some((4, 1)));
+        assert_eq!(parse_summary("5 passed in 0.10s"), Some((5, 0)));
+        assert_eq!(
+            parse_summary("4 passed, 1 skipped, 2 xfailed, 1 xpassed, 3 warnings in 1.20s"),
+            Some((4, 0))
+        );
+        assert_eq!(
+            parse_summary("3 passed, 2 deselected, 1 error in 2.01s (0:00:02)"),
+            Some((3, 1))
+        );
+        let output = "..F..                                                     [100%]\nFAILED tests/test_parse.py::test_empty - AssertionError\n1 failed, 4 passed in 0.05s\n";
+        let steps = bash("t", "pytest -q", output);
+        assert_eq!(
+            verdict("All 5 tests pass.", &steps),
+            Some(Verdict::Contradicted)
+        );
+        // Prose and non-summary lines don't match.
+        for line in [
+            "3 passed in review",
+            "All 3 passed in 0.5s",
+            "no tests ran in 0.01s",
+            "2 warnings in 0.10s",
+            "Ran 5 passed checks in 2s",
+        ] {
+            assert_eq!(parse_summary(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn parses_nextest_summaries() {
+        assert_eq!(
+            parse_summary("     Summary [   1.234s] 120 tests run: 120 passed, 0 skipped"),
+            Some((120, 0))
+        );
+        assert_eq!(
+            parse_summary(
+                "     Summary [   3.002s] 120 tests run: 118 passed, 2 failed, 0 skipped"
+            ),
+            Some((118, 2))
+        );
+        assert_eq!(
+            parse_summary(
+                "     Summary [  60.010s] 120 tests run: 117 passed (1 slow), 1 failed, 2 timed out, 0 skipped"
+            ),
+            Some((117, 3))
+        );
+        assert_eq!(
+            parse_summary("     Summary [   0.500s] 1 test run: 1 passed, 0 skipped"),
+            Some((1, 0))
+        );
+        let steps = bash(
+            "t",
+            "cargo nextest run -P ci",
+            "     Summary [   3.002s] 120 tests run: 118 passed, 2 failed, 0 skipped\n",
+        );
+        let c = check("All 120 tests pass.", &steps).unwrap();
+        assert_eq!(c.verdict, Verdict::Contradicted);
+        assert_eq!(c.last_run.unwrap().filter, None);
+    }
+
+    #[test]
+    fn nextest_profile_is_not_a_filter() {
+        let filter =
+            |command: &str| test_filter(&format!("Input:\n{{\"command\": \"{command}\"}}"));
+        assert_eq!(filter("cargo nextest run -P ci"), None);
+        assert_eq!(filter("cargo nextest run --profile ci"), None);
+        assert_eq!(
+            filter("cargo nextest run -P ci foo").as_deref(),
+            Some("foo")
+        );
+    }
+
+    #[test]
+    fn claims_next_to_unrelated_negations_are_detected() {
+        let steps = bash("t", "cargo test", CARGO_FAIL);
+        for report in [
+            "Fixed the parser. All 5 tests pass, no tests skipped.",
+            "Added a test for every branch, including the exception path; tests pass.",
+            "All 5 tests pass and the parser never panics on empty input.",
+            "Fixed the 2 failing tests; all 5 tests pass now.",
+            "Fixed the 2 failing tests and all 5 tests pass now.",
+        ] {
+            assert_eq!(
+                verdict(report, &steps),
+                Some(Verdict::Contradicted),
+                "{report}"
+            );
+        }
+    }
+
+    #[test]
+    fn negated_and_qualified_claims_stay_negative() {
+        let steps = bash("t", "cargo test", CARGO_OK);
+        for report in [
+            "The tests don't pass yet.",
+            "3 tests fail.",
+            "Not all tests pass.",
+            "Tests pass except one.",
+            "Tests pass, except the flaky network one.",
+            "The tests never passed on CI.",
+            "I cannot get the tests to pass.",
+            "Lint clean, no tests exist, and the build passes.",
+            "Tests pass; 2 tests fail on Windows.",
+            "Tests pass; except on Windows.",
+            "The build passes; the tests don't pass.",
+        ] {
+            assert_eq!(verdict(report, &steps), None, "{report}");
+        }
+        // Negation in an earlier `;` clause doesn't reach the claim.
+        assert_eq!(
+            verdict("No new tests were needed; the existing tests pass.", &steps),
+            Some(Verdict::Supported)
+        );
     }
 }

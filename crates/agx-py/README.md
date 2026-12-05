@@ -35,8 +35,12 @@ for step in steps:
     # cache_create, is_fork_root, tool_call_id
 
 # Scan a directory of sessions in parallel (rayon under the hood).
-# Yields per-session `ParsedSession`-shaped dicts.
+# One summary dict per session; a file that failed to parse appears as
+# {"path": ..., "error": ...} instead.
 for session in agx.load_corpus("sessions/"):
+    if "error" in session:
+        print("skipped", session["path"], session["error"])
+        continue
     print(session["path"], session["step_count"], session["totals"]["tokens_in"])
 
 # Scan arbitrary text for credentials / PII — mirrors `agx --scan-pii`.

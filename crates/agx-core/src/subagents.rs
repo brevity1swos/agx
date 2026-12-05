@@ -92,9 +92,44 @@ pub struct SessionTree {
 }
 
 /// `<dir>/<stem>.jsonl` → `<dir>/<stem>/subagents`.
+#[must_use]
 pub fn subagents_dir(session: &Path) -> Option<PathBuf> {
     let stem = session.file_stem()?;
     Some(session.with_file_name(stem).join("subagents"))
+}
+
+/// A subagent whose spawn chain loops back to itself (it "spawned" itself,
+/// or two spawned each other, from a duplicated id) can't be placed in the
+/// tree, so it becomes unlinked rather than vanishing from the output.
+/// Only the loop is cut: a subagent whose parent is merely unlinked keeps
+/// its real link.
+fn demote_unreachable(
+    subagents: &[Subagent],
+    mut links: Vec<(Spawner, Option<usize>)>,
+) -> Vec<(Spawner, Option<usize>)> {
+    let parent = |i: usize, links: &[(Spawner, Option<usize>)]| match &links[i].0 {
+        Spawner::Subagent { agent_id } => subagents.iter().position(|s| &s.agent_id == agent_id),
+        _ => None,
+    };
+    let on_cycle: Vec<bool> = (0..subagents.len())
+        .map(|start| {
+            let mut at = parent(start, &links);
+            for _ in 0..subagents.len() {
+                match at {
+                    Some(p) if p == start => return true,
+                    Some(p) => at = parent(p, &links),
+                    None => return false,
+                }
+            }
+            false
+        })
+        .collect();
+    for (link, cut) in links.iter_mut().zip(on_cycle) {
+        if cut {
+            *link = (Spawner::Unknown, None);
+        }
+    }
+    links
 }
 
 /// Load a Claude Code session and every subagent transcript stored beside
@@ -127,6 +162,7 @@ pub fn load_tree(session_path: &Path) -> Result<SessionTree> {
                 .map_or((Spawner::Unknown, None), |(s, i)| (s.clone(), Some(*i)))
         })
         .collect();
+    let links = demote_unreachable(&subagents, links);
 
     // Reports land in the spawner's transcript, so scan all of them.
     let mut reports = scan_handbacks(session_path)?;
@@ -183,6 +219,7 @@ pub struct HandbackWatch {
 }
 
 impl HandbackWatch {
+    #[must_use]
     pub fn new(session: &Path) -> Self {
         let mut watch = Self {
             session: session.to_path_buf(),
@@ -320,7 +357,9 @@ fn scan_handbacks(path: &Path) -> Result<HashMap<String, Vec<String>>> {
         if !buf.windows(10).any(|w| w == b"\"handback\"") {
             continue;
         }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+        let Ok(value) =
+            serde_json::from_slice::<serde_json::Value>(crate::timeline::strip_utf8_bom(&buf))
+        else {
             continue;
         };
         // A report reaching an idle spawner is a `user` entry with a
@@ -395,6 +434,41 @@ mod tests {
 
     fn write(path: &Path, lines: &[String]) {
         fs::write(path, lines.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn a_child_of_an_unlinked_subagent_keeps_its_link() {
+        let (tmp, session) = fixture();
+        fs::remove_file(tmp.path().join("s1/subagents/agent-aaa.meta.json")).unwrap();
+        let tree = load_tree(&session).unwrap();
+        let bbb = tree.subagents.iter().find(|s| s.agent_id == "bbb").unwrap();
+        assert_eq!(
+            bbb.spawned_by,
+            Spawner::Subagent {
+                agent_id: "aaa".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_subagent_linked_only_to_itself_is_listed_as_unlinked() {
+        let tmp = TempDir::new().unwrap();
+        let session = tmp.path().join("s1.jsonl");
+        write(&session, &[user("u1", "go")]);
+        let dir = tmp.path().join("s1").join("subagents");
+        fs::create_dir_all(&dir).unwrap();
+        write(
+            &dir.join("agent-aaa.jsonl"),
+            &[user("x1", "task"), agent_call("x2", "toolu_SELF")],
+        );
+        fs::write(
+            dir.join("agent-aaa.meta.json"),
+            r#"{"toolUseId":"toolu_SELF"}"#,
+        )
+        .unwrap();
+        let tree = load_tree(&session).unwrap();
+        assert!(matches!(tree.subagents[0].spawned_by, Spawner::Unknown));
+        assert_eq!(tree.subagents[0].spawn_step, None);
     }
 
     /// Parent spawns `aaa` (step 1); `aaa` spawns `bbb` (its step 1);

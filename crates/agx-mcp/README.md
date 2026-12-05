@@ -49,11 +49,16 @@ Add to your project's `.mcp.json`:
   "mcpServers": {
     "agx": {
       "command": "agx-mcp",
-      "args": ["--session", "${CLAUDE_SESSION_FILE}"]
+      "args": ["--session", "${AGX_SESSION}"]
     }
   }
 }
 ```
+
+Claude Code provides no variable holding the running session's
+transcript path, so export `AGX_SESSION` yourself before starting
+`claude`, or write an absolute path. See
+[docs/mcp-integration.md](../../docs/mcp-integration.md) for a recipe.
 
 Then the agent calls tools like:
 

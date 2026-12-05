@@ -85,7 +85,7 @@ pub struct AssistantEntry {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AssistantMessage {
-    /// API response id (e.g. "msg_01..."). Claude Code writes one JSONL
+    /// API response id (e.g. "`msg_01`..."). Claude Code writes one JSONL
     /// line per content block, and every line from the same response
     /// repeats this id along with the full `usage` — `timeline::build`
     /// uses it to attach usage only once per response.
@@ -170,7 +170,12 @@ pub fn load(path: &Path) -> Result<Vec<Entry>> {
         if n == 0 {
             break;
         }
-        let line = String::from_utf8_lossy(&buf);
+        // The first line may open with a UTF-8 BOM.
+        let line = String::from_utf8_lossy(if i == 0 {
+            crate::timeline::strip_utf8_bom(&buf)
+        } else {
+            &buf
+        });
         if line.trim().is_empty() {
             continue;
         }

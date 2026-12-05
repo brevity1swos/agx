@@ -1,6 +1,6 @@
-//! OpenTelemetry GenAI parser — reads OTLP-JSON trace exports produced by
+//! OpenTelemetry `GenAI` parser — reads OTLP-JSON trace exports produced by
 //! `otel-desktop-viewer`, `otel-cli export`, and direct `application/json`
-//! OTLP endpoints. Maps OTel GenAI semantic-convention attributes into the
+//! OTLP endpoints. Maps `OTel` `GenAI` semantic-convention attributes into the
 //! shared `timeline::Step` model.
 //!
 //! Coverage is deliberately focused on the attribute shape most
@@ -12,14 +12,14 @@
 //!   skipping any leading prompts that replay turns already on the timeline
 //! - `gen_ai.completion.{N}.role` / `.content` produce assistant steps
 //! - `gen_ai.tool.name` / `.call.id` / `.call.arguments` / `.call.result`
-//!   on an `execute_tool` span produce a paired tool_use + tool_result
+//!   on an `execute_tool` span produce a paired `tool_use` + `tool_result`
 //! - `gen_ai.request.model` + `gen_ai.usage.input_tokens` / `.output_tokens`
 //!   / `.cache_read_tokens` / `.cache_creation_tokens` attach to the first
 //!   step emitted from the span (same convention as other agx parsers)
 //!
 //! The parser intentionally ignores spans with no `gen_ai.*` attributes —
 //! generic HTTP/DB spans in the same trace don't belong in an agent
-//! timeline. It also ignores OpenInference attributes (`llm.*`) today;
+//! timeline. It also ignores `OpenInference` attributes (`llm.*`) today;
 //! they'll be added in a follow-up if fixtures land in `tests/corpus/`.
 
 use crate::timeline::{
@@ -168,7 +168,7 @@ fn has_no_usage(step: &Step) -> bool {
     step.tokens_in.is_none() && step.tokens_out.is_none() && step.model.is_none()
 }
 
-/// Convert OTel's AnyValue shape to a plain `serde_json::Value` keyed by
+/// Convert `OTel`'s `AnyValue` shape to a plain `serde_json::Value` keyed by
 /// attribute name. Numeric values in OTLP JSON come as strings under
 /// `intValue` (JSON's int64 gap); normalize them to JSON numbers where
 /// possible so downstream code can just ask `as_u64()` / `as_str()`.
@@ -396,7 +396,7 @@ fn get_str<'a>(attrs: &'a HashMap<String, serde_json::Value>, key: &str) -> Opti
 }
 
 fn get_u64(attrs: &HashMap<String, serde_json::Value>, key: &str) -> Option<u64> {
-    attrs.get(key).and_then(|v| v.as_u64())
+    attrs.get(key).and_then(serde_json::Value::as_u64)
 }
 
 #[cfg(test)]

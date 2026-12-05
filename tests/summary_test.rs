@@ -221,3 +221,57 @@ fn debug_unknowns_runs_without_error_and_prints_to_stderr() {
         "summary missing: {stdout}"
     );
 }
+
+#[test]
+fn session_flags_with_a_subcommand_are_rejected_but_no_cost_is_global() {
+    let run = |args: &[&str]| {
+        Command::new(agx_bin())
+            .args(args)
+            .output()
+            .expect("failed to run agx")
+    };
+    let rejected = run(&["--export", "json", "doctor"]);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--export"));
+    assert!(run(&["--no-cost", "corpus", "assets"]).status.success());
+    assert!(run(&["corpus", "assets", "--no-cost"]).status.success());
+}
+
+#[test]
+fn print_modes_without_a_session_path_error_instead_of_prompting() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new(agx_bin())
+        .args(["--export", "json"])
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("failed to run agx");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty(), "stdout must stay clean");
+}
+
+#[test]
+fn diff_output_escapes_control_characters_in_tool_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("esc.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            r#"{"type":"assistant","uuid":"a1","parentUuid":null,"message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Ed\u001b]0;PWNED\u0007it","input":{}}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let output = Command::new(agx_bin())
+        .arg(&path)
+        .arg("--diff")
+        .arg("assets/sample_session.jsonl")
+        .output()
+        .expect("failed to run agx");
+    assert!(output.status.success());
+    assert!(
+        !output.stdout.contains(&0x1b),
+        "ESC reached stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

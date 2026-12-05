@@ -5,7 +5,7 @@ use std::path::Path;
 /// A recognized session format.
 ///
 /// `#[non_exhaustive]` signals that new variants will land as new
-/// parsers ship (e.g. LlamaIndex, Pydantic AI). External
+/// parsers ship (e.g. `LlamaIndex`, Pydantic AI). External
 /// pattern matches must include a wildcard arm; internal matches
 /// stay exhaustive. See `docs/stability.md` for the full
 /// versioning policy.
@@ -59,20 +59,21 @@ impl fmt::Display for Format {
 /// The ordering matters. For example, a Vercel AI SDK save has
 /// `messages` at the top level (which would otherwise match Generic),
 /// so the Vercel-specific markers (`finishReason` / `stepType` /
-/// camelCase `toolCallId`) are checked first. Same story for LangChain
+/// camelCase `toolCallId`) are checked first. Same story for `LangChain`
 /// exports that happen to include a `messages` field under `inputs`.
 pub fn detect(path: &Path) -> Result<Format> {
     // Read bytes first so we can distinguish text formats from binary OTLP.
     // `read_to_string` used to be enough when all supported formats were
     // UTF-8 JSON/JSONL, but Phase 2.2 (binary OTLP) requires us to
     // gracefully route non-UTF-8 content to the protobuf parser.
-    let bytes =
+    let raw =
         std::fs::read(path).with_context(|| format!("reading session file: {}", path.display()))?;
+    let bytes = crate::timeline::strip_utf8_bom(&raw);
     if bytes.is_empty() {
         return Err(anyhow!("session file is empty"));
     }
 
-    if !looks_like_text(&bytes) {
+    if !looks_like_text(bytes) {
         // Not UTF-8 → must be binary. Only binary format agx handles today
         // is OTLP protobuf. We route to OtelProto regardless of whether the
         // `otel-proto` feature is enabled at build time; the load dispatch
@@ -85,7 +86,7 @@ pub fn detect(path: &Path) -> Result<Format> {
     // window (a corrupted log line, a mis-encoded paste). Detection only
     // needs the shape, so a lossy view is fine; it borrows when the whole
     // file is valid.
-    let content = String::from_utf8_lossy(&bytes);
+    let content = String::from_utf8_lossy(bytes);
     let content = content.as_ref();
 
     // Single JSON object: OTel GenAI (resourceSpans), LangSmith/LangChain
@@ -345,5 +346,33 @@ mod tests {
         let mut f = NamedTempFile::new().unwrap();
         f.write_all(&[0x0a, 0x80, 0xff, 0xfe]).unwrap();
         assert_eq!(detect(f.path()).unwrap(), Format::OtelProto);
+    }
+
+    #[test]
+    fn utf8_bom_is_ignored_by_detect_and_every_parser() {
+        for fixture in [
+            "sample_session.jsonl",
+            "sample_codex_session.jsonl",
+            "sample_gemini_session.json",
+            "sample_generic_session.json",
+            "sample_langchain_export.json",
+            "sample_otel_json_traces.json",
+            "sample_vercel_ai_session.json",
+        ] {
+            let path = Path::new("../../assets").join(fixture);
+            let plain = std::fs::read(&path).unwrap();
+            let mut f = NamedTempFile::new().unwrap();
+            f.write_all("\u{FEFF}".as_bytes()).unwrap();
+            f.write_all(&plain).unwrap();
+            let format = detect(&path).unwrap();
+            assert_eq!(detect(f.path()).unwrap(), format, "{fixture}");
+            let with_bom = crate::loader::load_session(f.path())
+                .unwrap_or_else(|e| panic!("{fixture}: {e:#}"));
+            let without = crate::loader::load_session(&path).unwrap();
+            assert_eq!(with_bom.len(), without.len(), "{fixture}");
+            assert_eq!(with_bom[0].detail, without[0].detail, "{fixture}");
+            let report = crate::debug_unknowns::scan(format, f.path());
+            assert!(report.is_ok(), "{fixture}");
+        }
     }
 }
