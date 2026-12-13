@@ -6,6 +6,163 @@ Stability commitments — which fields, flags, and APIs will or won't change acr
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-10
+
+### Bug Fixes
+
+- Review and tech-debt sweep (pricing, claims, cli, tui, parsers) ([#26](https://github.com/brevity1swos/agx/pull/26))
+## Summary
+  Four rounds of repository review and tech-debt scanning. Each round's
+  fixes were reviewed again for regressions until the non-claims areas
+  came back clean. Every fix has a regression test.
+
+  **Costs and parsing**
+  - Fixed the Sonnet 5.5 cache-read price ($0.20 → $0.10) and added Fable
+  5.2, Mythos 5.2 and Mythos 5. Every Anthropic row was checked against
+  the live pricing page on 2026-12-04.
+  - Gemini now counts thinking and tool-use prompt tokens. LangChain reads
+  content-block lists and falls back from an empty `token_usage`. Vercel
+  picks its cache convention from the root model.
+  - Files that start with a UTF-8 BOM now load. `--after`/`--before` keep
+  steps that have no timestamp.
+
+  **Claim checker** (`agx subagents`, `--notify-on-claims`)
+  - Catches crashed `cargo test` binaries. Parses `pytest -q` and nextest
+  output.
+  - Ordinary phrasings no longer hide a claim. Commands that run no tests
+  (`--no-run`, `--list`, `--collect-only`, `--help`) are ignored.
+  - A later test command whose output can't be read makes the verdict
+  `unverified` instead of falling back to an earlier pass.
+  - A table test pins every phrasing raised during review.
+
+  **CLI and TUI**
+  - Session flags given with a subcommand are now an error; they used to
+  be silently ignored. `--no-cost` stays global.
+  - Print modes without a session path now error instead of opening the
+  picker on stdout.
+  - The TUI won't start without a terminal on stdout. A piped
+  `--debug-unknowns` prints its report and exits 0.
+  - Session text printed by `--diff` and corpus output is sanitized, so it
+  can't carry terminal escapes.
+  - `--jump-to N` now counts the step numbers that `--export json` and
+  `--scan-pii` print, mapped through any slice or filter. Before, it
+  counted visible rows.
+  - Help overlay scrolls; Ctrl+C quits or cancels a prompt; keys pressed
+  during a replay are dropped; stale notes are reported correctly.
+
+  **Other**
+  - Exports drop notes that point past the last step. The PII scan no
+  longer reports package versions as emails, and handles punycode domains.
+  - `agx subagents` shows subagents whose spawn link loops. A child of an
+  unlinked subagent keeps its link.
+  - Replay flags truncation only when bytes were dropped, and skips a
+  second process-group kill after a timeout.
+  - Docs: wasm `load()` throws on wasm32 and the README now says so; the
+  Python corpus example handles error entries; `agx-mcp` no longer uses
+  the nonexistent `CLAUDE_SESSION_FILE`; `CLAUDE.md` is updated.
+  - Debt: lockfile refreshed within semver and MSRV, which clears the
+  `lru`, `number_prefix` and yanked `pin-project-lite` audit warnings.
+  Clippy pedantic machine-applicable fixes applied.
+
+  ## Behavior changes worth a release note
+  - Top-level session flags combined with a subcommand now exit 2.
+  - `--jump-to` counts original step indices, as `--export json` and
+  `--scan-pii` number them. A slice or filter maps it to the first visible
+  step at or after N.
+  - `semantic::rank` and other agx-core signatures are unchanged in this
+  PR. New public module: `agx_core::text` (`printable`).
+
+  ## Not in this PR
+  - `docs/suite-conventions.md`: its `--jump-to <session>:<step>` form and
+  the `R` regex-lens key don't match the code. The file must stay
+  identical across rgx, agx and sift, so this needs a cross-repo change.
+  - wasm32 `load()` needs bytes-based parser entry points.
+  - `go test` output isn't parsed yet.
+
+  ## Test plan
+  - [x] `cargo test` and `clippy -D warnings` with default features,
+  `otel-proto`, `notifications` and `embedding-search`
+  - [x] clippy on `agx-py`/`agx-wasm`, `cargo fmt --check`, `cargo doc`
+  with warnings as errors, `cargo +1.88 check`, `cargo audit` (0
+  vulnerabilities)
+  - [x] Reviewers' synthetic repros rerun end to end against the built
+  binary
+  - [x] Merges cleanly with current `main` ([#25](https://github.com/brevity1swos/agx/pull/25))
+
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+  ---------
+- *(deps)* Bump serde_json to 1.0.157 for security advisories ([#29](https://github.com/brevity1swos/agx/pull/29))
+Lockfile-only update.
+
+  - `serde_json` 1.0.154 → 1.0.157: fixes RUSTSEC-2026-0650 (stack
+  overflow parsing a `Value` from untrusted input), RUSTSEC-2026-0649
+  (`RawValue` from a map skips JSON validation) and RUSTSEC-2026-0659
+  (non-UTF-8 error message for a `bool` map key). agx and agx-mcp parse
+  session files they did not write, so a crafted file could crash them.
+  - `serde` / `serde_core` / `serde_derive` 1.0.229 → 1.0.230: 1.0.229 was
+  yanked.
+
+  These advisories fail `cargo audit` on the release PR ([#28](https://github.com/brevity1swos/agx/pull/28)); merging
+  this lets release-plz refresh it so the release ships the fixed
+  versions.
+
+### Documentation
+
+- Describe current otel span building and fork detection ([#24](https://github.com/brevity1swos/agx/pull/24))
+## Summary
+  Updates two `CLAUDE.md` bullets to match the code after #21.
+
+  - **OTel GenAI:** both decoders reduce spans to `SpanData` and share
+  `otel_json::build_steps`; the old `append_span` reference is gone.
+  Documents that agent-level spans are dropped when LLM spans exist,
+  replayed prompts are skipped, usage from tool-call-only chat spans is
+  held until the next step without usage, and prompts and completions take
+  the span's start and end times.
+  - **Fork detection:** tool-result entries and blocks continuing the same
+  `message.id` are not counted as children, so parallel tool calls no
+  longer look like forks. A thinking-only first block passes the flag to
+  the response's next step.
+
+  ## Test plan
+  - [x] Checked against `crates/agx-core/src/otel_json.rs` and
+  `timeline.rs`
+  - [x] Docs only
+
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+- *(conventions)* Mark the sift export schema experimental ([#25](https://github.com/brevity1swos/agx/pull/25))
+## Summary
+  Keeps agx's copy of `docs/suite-conventions.md` in sync with
+  brevity1swos/sift#7, which drops the `sift export --format json`
+  stability commitment under its kill criterion: no consumer shipped
+  within six months. Docs only. Merge after sift#7.
+
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+### Miscellaneous
+
+- Ship license texts in agx-core and agx-mcp ([#27](https://github.com/brevity1swos/agx/pull/27))
+## Summary
+  `cargo package` only includes files from the crate's own directory, so
+  `agx-core` and `agx-mcp` went to crates.io without the root
+  `LICENSE-MIT` / `LICENSE-APACHE` texts. This adds a symlink to both root
+  files in each crate; cargo follows the links and packages the real
+  contents. `agx-tui` is the root package and already ships them. `agx-py`
+  and `agx-wasm` aren't published to crates.io and are unchanged.
+
+  Publishing runs on Linux via release-plz. On a Windows checkout without
+  symlink support the links become small text files, which doesn't affect
+  builds or tests.
+
+  ## Test plan
+  - [x] `cargo package --list -p agx-core` / `-p agx-mcp` list both files
+  (none before)
+  - [x] Extracted `agx-core-0.5.0.crate`: both are regular files with the
+  full text
+
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+
 ## [0.4.1] - 2026-12-02
 
 ### Bug Fixes
